@@ -75,8 +75,10 @@ public final class KnowledgeAssistantService {
             semantic=vector.find(owner,question,16).stream().filter(hit->hit.similarity()>=properties.getMinimumSimilarity()).toList();
         } catch(RuntimeException unavailable){/* Keep lexical retrieval available if embedding or vector search fails. */}
         if(vectorPaid)completed=true;
-        var evidence=selectEvidence(lexical,semantic,terms,question,
-            properties.getMaxEvidence(),history.isEmpty()?properties.getMaxEvidenceChars():Math.min(4000,properties.getMaxEvidenceChars()));
+        int limit=overview(question)?properties.getMaxEvidence():Math.min(4,properties.getMaxEvidence());
+        int historyChars=history.stream().mapToInt(turn->turn.question().length()+turn.answer().length()).sum();
+        int budget=Math.min(properties.getMaxEvidenceChars(),7000-question.length()-historyChars-limit*420-220);
+        var evidence=selectEvidence(lexical,semantic,terms,question,limit,budget);
         if(evidence.isEmpty())return noEvidence();
         recheck(owner,evidence);
         if(location){
@@ -96,6 +98,7 @@ public final class KnowledgeAssistantService {
         }
         var sources=new LinkedHashMap<String,KnowledgeAssistantStore.Evidence>();
         var prompt=new StringBuilder("当前问题：").append(question).append("\n");
+        prompt.append("本轮最多返回 ").append(limit).append(" 个要点。\n");
         if(!history.isEmpty()){
             prompt.append("近期对话（仅用于理解指代，不是事实来源）：\n");
             for(Turn turn:history)prompt.append("问：").append(turn.question()).append("\n答：").append(turn.answer()).append("\n");
@@ -111,7 +114,7 @@ public final class KnowledgeAssistantService {
             recheck(owner,evidence);
             JSONObject generated=cloud.generate(prompt.toString());completed=true;
             JSONArray raw=generated.getJSONArray("claims");
-            if(raw==null||raw.size()>4)throw KnowledgeFailure.unavailable();
+            if(raw==null||raw.size()>limit)throw KnowledgeFailure.unavailable();
             recheck(owner,evidence);
             if(raw.isEmpty())return noEvidence();
             List<Claim> claims=new ArrayList<>();LinkedHashSet<String> selected=new LinkedHashSet<>();
@@ -120,9 +123,18 @@ public final class KnowledgeAssistantService {
                 String text=claim.getString("text"),quote=claim.getString("quote"),sourceId=claim.getString("source");
                 var item=sources.get(sourceId);
                 if(item==null)throw KnowledgeFailure.unavailable();
-                if(!KnowledgeAssistantQuery.supports(text,quote,item.excerpt()))return noEvidence();
-                claims.add(new Claim(text.strip(),quote,sourceId));selected.add(sourceId);
+                if(KnowledgeAssistantQuery.supports(text,quote,item.excerpt())){
+                    claims.add(new Claim(text.strip(),quote,sourceId));
+                }else if(text!=null&&KnowledgeAssistantQuery.supports(quote,quote,item.excerpt())
+                    && KnowledgeAssistantQuery.overlap(quote,terms)>0
+                    && KnowledgeAssistantQuery.overlap(quote,KnowledgeAssistantQuery.terms(text,null))>0){
+                    claims.add(new Claim("原文摘录："+quote.strip(),quote,sourceId));
+                }else{
+                    continue;
+                }
+                selected.add(sourceId);
             }
+            if(claims.isEmpty())return noEvidence();
             List<Source> verified=new ArrayList<>();
             for(String id:selected){var item=sources.get(id);verified.add(new Source(id,item.entryId(),item.revision(),item.fileVersion(),item.title(),item.excerpt(),item.page(),item.fromLine(),item.toLine(),"/knowledge?entry="+item.entryId()));}
             String answer=String.join("\n",claims.stream().map(Claim::text).toList());
@@ -136,7 +148,7 @@ public final class KnowledgeAssistantService {
     private static List<KnowledgeAssistantStore.Evidence> selectEvidence(List<KnowledgeAssistantStore.Evidence> lexical,
             List<KnowledgeAssistantVector.Hit> semantic,List<String> terms,String question,int limit,int maxChars){
         Map<String,Candidate> candidates=new LinkedHashMap<>();
-        boolean overview=question.contains("介绍")||question.contains("概述")||question.contains("入门")||question.contains("是什么");
+        boolean overview=overview(question);
         for(int i=0;i<lexical.size();i++){
             var item=lexical.get(i);double score=1.0/(60+i);
             addCandidate(candidates,item,score,terms,overview);
@@ -151,12 +163,17 @@ public final class KnowledgeAssistantService {
         for(Candidate candidate:ranked){
             var item=candidate.item();if(selected.size()>=limit||remaining<4)break;
             if(perEntry.getOrDefault(item.entryId(),0)>=2)continue;
+            if(selected.stream().anyMatch(existing->existing.entryId().equals(item.entryId())
+                && (existing.excerpt().contains(item.excerpt())||item.excerpt().contains(existing.excerpt()))))continue;
             int size=Math.min(remaining,item.excerpt().length());if(size<4)continue;
             selected.add(new KnowledgeAssistantStore.Evidence(item.entryId(),item.revision(),item.fileVersion(),item.fileSource(),
                 item.title(),item.excerpt().substring(0,size),item.page(),item.fromLine(),item.toLine()));
             perEntry.merge(item.entryId(),1,Integer::sum);remaining-=size;
         }
         return List.copyOf(selected);
+    }
+    private static boolean overview(String question){
+        return List.of("介绍","概述","入门","是什么","详细","全面").stream().anyMatch(question::contains);
     }
     private static void addCandidate(Map<String,Candidate> candidates,KnowledgeAssistantStore.Evidence item,double score,List<String> terms,boolean overview){
         String title=item.title().strip().toLowerCase(Locale.ROOT);

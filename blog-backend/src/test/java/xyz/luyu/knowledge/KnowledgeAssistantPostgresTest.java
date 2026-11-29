@@ -22,6 +22,50 @@ class KnowledgeAssistantPostgresTest {
         assertTrue(assistant.ready(owner));
     }
     @AfterEach void close(){pool.close();}
+    @Test void metadataSaveAdvancesVectorRevisionWithoutReplacingEmbedding(){
+        long testOwner=owner+5;
+        UUID entry=UUID.randomUUID();
+        knowledge.save(testOwner,new Write(UUID.randomUUID(),entry,0,
+            new Content(Kind.NOTE,"原始标题","可索引正文","",null,List.of())));
+        var params=KnowledgeStore.params(testOwner,entry).addValue("profile","synthetic")
+            .addValue("fileReady",false).addValue("file",null).addValue("revision",2L);
+        knowledge.tx(testOwner,()->{
+            knowledge.jdbc.update("""
+                INSERT INTO knowledge_assistant.vector_entry
+                (owner_id,entry_id,source_revision,file_ready,profile,next_chunk,total_chunks,status)
+                VALUES (:owner,:id,1,false,:profile,1,1,'READY')
+                """,params);
+            knowledge.jdbc.update("""
+                INSERT INTO knowledge_assistant.vector_chunk
+                (owner_id,entry_id,chunk_index,source_revision,profile,source_kind,excerpt,dimensions,embedding)
+                VALUES (:owner,:id,0,1,:profile,'BODY','可索引正文',2,CAST('[1,2]' AS diary_vector.vector))
+                """,params);
+            return null;
+        });
+        knowledge.save(testOwner,new Write(UUID.randomUUID(),entry,1,
+            new Content(Kind.NOTE,"原始标题","可索引正文","https://example.com",null,List.of())));
+        assertTrue(knowledge.tx(testOwner,()->KnowledgeAssistantVector.reuseCurrentVectors(knowledge,params)));
+        assertEquals("2:[1,2]",knowledge.tx(testOwner,()->knowledge.jdbc.queryForObject("""
+            SELECT source_revision||':'||embedding::text FROM knowledge_assistant.vector_chunk
+            WHERE owner_id=:owner AND entry_id=:id
+            """,params,String.class)));
+        knowledge.save(testOwner,new Write(UUID.randomUUID(),entry,2,
+            new Content(Kind.NOTE,"原始标题","更新后的正文","https://example.com",null,List.of())));
+        params.addValue("revision",3L);
+        assertFalse(knowledge.tx(testOwner,()->KnowledgeAssistantVector.reuseCurrentVectors(knowledge,params)));
+    }
+    @Test void tagOnlyMatchRequiresRelevantBodyEvidence(){
+        long testOwner=owner+4;
+        UUID category=UUID.randomUUID(),tag=UUID.randomUUID(),supported=UUID.randomUUID(),unrelated=UUID.randomUUID();
+        knowledge.saveLabel(testOwner,new LabelWrite(category,"CATEGORY","基础知识",null,0));
+        knowledge.saveLabel(testOwner,new LabelWrite(tag,"TAG","多模态",category,0));
+        knowledge.save(testOwner,new Write(UUID.randomUUID(),supported,0,
+            new Content(Kind.NOTE,"模型笔记","Multimodal models process images and text.","",category,List.of(tag))));
+        knowledge.save(testOwner,new Write(UUID.randomUUID(),unrelated,0,
+            new Content(Kind.NOTE,"其他笔记","这个条目记录天气。","",category,List.of(tag))));
+        var results=assistant.find(testOwner,List.of("多模态"),4,4800);
+        assertEquals(List.of(supported),results.stream().map(KnowledgeAssistantStore.Evidence::entryId).toList());
+    }
     @Test void quotasAndConcurrencyAreAtomicAcrossRequests()throws Exception{
         var config=new KnowledgeAssistantProperties();config.setDailyPerAccount(2);config.setDailySite(2);config.setMaxConcurrent(2);
         ExecutorService workers=Executors.newFixedThreadPool(5);

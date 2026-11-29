@@ -45,6 +45,9 @@ VALUES (1,md5('unclassified-git')::uuid,1,'{"kind":"NOTE","title":"Git 笔记","
     sql(hierarchy_migration);sql(hierarchy_migration)
     assistant_migration=(ROOT/'scripts/knowledge/004-assistant-usage.sql').read_text(encoding='utf-8')
     sql(assistant_migration);sql(assistant_migration)
+    sql("CREATE SCHEMA diary_vector; CREATE EXTENSION vector WITH SCHEMA diary_vector;")
+    vector_migration=(ROOT/'scripts/knowledge/005-assistant-vector.sql').read_text(encoding='utf-8')
+    sql(vector_migration);sql(vector_migration)
     assert sql("SELECT count(*) FROM pg_class c JOIN pg_namespace n ON n.oid=c.relnamespace WHERE n.nspname='knowledge_assistant' AND c.relname='usage' AND c.relrowsecurity AND c.relforcerowsecurity").stdout.strip()=='1'
     assert sql("""SELECT count(*) FROM knowledge.label t JOIN knowledge.label c
       ON c.owner_id=t.owner_id AND c.id=t.parent_category_id

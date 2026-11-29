@@ -18,12 +18,17 @@ class KnowledgeAssistantQueryTest {
         assertTrue(terms.contains("持久化"));
     }
     @Test void claimNeedsExactQuoteAndRelevantTerms(){
-        assertTrue(KnowledgeAssistantQuery.supports("AOF 记录写命令","AOF 记录写命令","AOF 记录写命令，恢复时重放。"));
+        assertFalse(KnowledgeAssistantQuery.supports("AOF 记录写命令","AOF 记录写命令","AOF 记录写命令，恢复时重放。"));
         assertFalse(KnowledgeAssistantQuery.supports("MySQL 默认端口是 3306","AOF 记录写命令","AOF 记录写命令，恢复时重放。"));
         assertFalse(KnowledgeAssistantQuery.supports("AOF 记录写命令","虚构原文","AOF 记录写命令，恢复时重放。"));
         assertFalse(KnowledgeAssistantQuery.supports("AOF 记录写命令，但保证永不丢数据","AOF 记录写命令","AOF 记录写命令，恢复时重放。"));
-        assertTrue(KnowledgeAssistantQuery.supports("记录写命令","AOF 记录写命令","AOF 记录写命令，恢复时重放。"));
-        assertTrue(KnowledgeAssistantQuery.supports("AOF 记录写命令以便恢复","AOF 记录写命令，恢复时重放","AOF 记录写命令，恢复时重放。"));
+        assertFalse(KnowledgeAssistantQuery.supports("记录写命令","AOF 记录写命令","AOF 记录写命令，恢复时重放。"));
+        assertFalse(KnowledgeAssistantQuery.supports("AOF 记录写命令以便恢复","AOF 记录写命令，恢复时重放","AOF 记录写命令，恢复时重放。"));
+    }
+    @Test void requiresCompleteSourceSentence() {
+        assertTrue(KnowledgeAssistantQuery.supports("AOF 不能保证零丢失","AOF 不能保证零丢失","AOF 不能保证零丢失。"));
+        assertFalse(KnowledgeAssistantQuery.supports("AOF 能保证零丢失","AOF 不能保证零丢失","AOF 不能保证零丢失。"));
+        assertFalse(KnowledgeAssistantQuery.supports("上限为 10 MB","上限为 20 MB","上限为 20 MB。"));
     }
     @Test void introductionQuestionSearchesForTopicInsteadOfInstruction(){
         assertEquals(List.of("java"),KnowledgeAssistantQuery.terms("给我详细介绍一下java",null));

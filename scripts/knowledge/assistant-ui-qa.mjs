@@ -10,6 +10,7 @@ const browser = await chromium.launch({ headless: true, ...(process.env.PLAYWRIG
 try {
   for (const width of [360, 390, 430, 1440]) {
     const asks = []
+    let capabilityFailure = false
     const context = await browser.newContext({ viewport: { width, height: 800 }, reducedMotion: 'reduce' })
     await context.addInitScript(() => localStorage.setItem('Token', JSON.stringify({ token: 'fictional-assistant-qa', expire: new Date(Date.now() + 3600000).toISOString() })))
     await context.route('**/*', route => {
@@ -18,7 +19,10 @@ try {
       if (!url.pathname.startsWith('/api/')) return route.continue()
       const path = url.pathname.slice(4)
       let data = []
-      if (path === '/knowledge/view/assistant/capabilities') data = { available: true, message: '可以提问' }
+      if (path === '/knowledge/view/assistant/capabilities') {
+        if (capabilityFailure) return route.abort()
+        data = { available: true, message: '可以提问' }
+      }
       else if (path === '/knowledge/view/assistant/ask') {
         const request = JSON.parse(route.request().postData() || '{}'); asks.push(request)
         const answer = request.question.includes('注入') ? '<img src=x onerror="window.assistantInjected=true">' : 'Redis 使用 AOF 记录命令。'
@@ -59,6 +63,17 @@ try {
     await panel.getByText('Redis 使用 AOF 记录命令。', { exact: true }).first().waitFor()
     assert.equal((await panel.locator('.evidence pre code').first().textContent())?.trim(), 'Redis 使用 AOF 记录命令。', 'source Markdown renders as a code block')
     assert.deepEqual(asks[0].history, [], 'first question has no history')
+    await panel.getByLabel('向知识库提问').fill('暂存草稿')
+    capabilityFailure = true
+    await page.evaluate(() => window.dispatchEvent(new Event('focus')))
+    const retry = page.getByRole('button', { name: '客服连接中断，重试' })
+    await retry.waitFor()
+    assert.equal(await panel.count(), 0, 'private content is removed while access is unknown')
+    capabilityFailure = false
+    await retry.click()
+    await panel.waitFor()
+    assert.equal(await panel.getByLabel('向知识库提问').inputValue(), '暂存草稿')
+    await panel.getByText('Redis 使用 AOF 记录命令。', { exact: true }).first().waitFor()
     await panel.getByLabel('向知识库提问').fill('注入')
     await panel.getByRole('button', { name: '发送' }).click()
     await panel.locator('.claim').nth(1).waitFor()

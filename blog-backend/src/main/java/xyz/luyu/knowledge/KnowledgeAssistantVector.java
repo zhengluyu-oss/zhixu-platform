@@ -74,6 +74,7 @@ final class KnowledgeAssistantVector {
             boolean fileReady=entry.fileVersion()!=null && Boolean.TRUE.equals(store.jdbc.queryForObject(
                 "SELECT EXISTS(SELECT FROM knowledge.processing_job WHERE owner_id=:owner AND entry_id=:id AND file_version=:file AND state='READY')",p,Boolean.class));
             p.addValue("fileReady",fileReady);
+            if(reuseCurrentVectors(store,p))return null;
             var chunks=chunks(store,owner,entry,fileReady);
             var previous=store.jdbc.query("SELECT source_revision,file_version,profile,file_ready,next_chunk FROM knowledge_assistant.vector_entry WHERE owner_id=:owner AND entry_id=:id",p,
                 (r,n)->new Object[]{r.getLong(1),r.getObject(2,UUID.class),r.getString(3),r.getBoolean(4),r.getInt(5)});
@@ -100,6 +101,25 @@ final class KnowledgeAssistantVector {
             List<Chunk> selected=chunks.subList(first,Math.min(first+8,chunks.size()));
             return new Batch(entry.id(),entry.revision(),entry.fileVersion(),fileReady,profile,entry.content().title(),first,List.copyOf(selected));
         });
+    }
+    static boolean reuseCurrentVectors(KnowledgeStore store,MapSqlParameterSource params){
+        int updated=store.jdbc.update("""
+            UPDATE knowledge_assistant.vector_entry i SET source_revision=:revision,updated_at=now()
+            FROM knowledge.entry e, knowledge.entry_revision r
+            WHERE i.owner_id=:owner AND i.entry_id=:id AND i.status='READY'
+              AND i.source_revision<>:revision AND i.profile=:profile AND i.file_ready=:fileReady
+              AND i.file_version IS NOT DISTINCT FROM CAST(:file AS uuid)
+              AND e.owner_id=i.owner_id AND e.id=i.entry_id AND e.revision=:revision AND e.deleted_at IS NULL
+              AND r.owner_id=i.owner_id AND r.entry_id=i.entry_id AND r.revision=i.source_revision
+              AND r.current_file_version IS NOT DISTINCT FROM i.file_version
+              AND r.content->>'title'=e.title AND r.content->>'body'=e.body
+            """,params);
+        if(updated==0)return false;
+        store.jdbc.update("""
+            UPDATE knowledge_assistant.vector_chunk SET source_revision=:revision
+            WHERE owner_id=:owner AND entry_id=:id AND profile=:profile
+            """,params);
+        return true;
     }
     private static List<Chunk> chunks(KnowledgeStore store,long owner,KnowledgeModels.Entry entry,boolean fileReady){
         List<Chunk> chunks=new ArrayList<>();

@@ -120,7 +120,7 @@ class KnowledgeAssistantTest {
         when(vector.find(eq(7L),anyString(),anyInt())).thenReturn(List.of(new KnowledgeAssistantVector.Hit(intro,0.8)));
         when(store.current(eq(7L),any())).thenReturn(true);
         when(store.reserve(eq(7L),eq(9L),any(),any())).thenReturn(true);
-        when(cloud.generate(anyString())).thenReturn(JSON.parseObject("{\"claims\":[{\"text\":\"Java 是跨平台的编程语言\",\"source\":\"S1\",\"quote\":\"Java 是一种跨平台编程语言\"}]}"));
+        when(cloud.generate(anyString())).thenReturn(JSON.parseObject("{\"claims\":[{\"text\":\"Java 是一种跨平台编程语言\",\"source\":\"S1\",\"quote\":\"Java 是一种跨平台编程语言\"}]}"));
         var result=improved.ask(new KnowledgeAssistantService.Question("给我详细介绍一下java"));
         assertEquals("ANSWERED",result.state());
         assertEquals(intro.entryId(),result.sources().get(0).entryId());
@@ -167,15 +167,33 @@ class KnowledgeAssistantTest {
         verify(cloud,times(1)).generate(anyString());verify(store).finish(eq(7L),any(),eq(false));
     }
     @Test void unsupportedClaimReturnsNoEvidenceAfterOnePaidCall(){
-        authorize();var evidence=new KnowledgeAssistantStore.Evidence(UUID.randomUUID(),1,null,false,"Redis","AOF 记录写命令，恢复时重放命令。",null,null,null);
+        authorize();var evidence=new KnowledgeAssistantStore.Evidence(UUID.randomUUID(),1,null,false,"Redis","AOF 记录写命令。恢复时重放命令。",null,null,null);
         when(store.find(eq(7L),anyList(),anyInt(),anyInt())).thenReturn(List.of(evidence));when(store.current(7,evidence)).thenReturn(true);
         when(store.reserve(eq(7L),eq(9L),any(),any())).thenReturn(true);
         when(cloud.generate(anyString())).thenReturn(JSON.parseObject("{\"claims\":[{\"text\":\"MySQL 默认端口是 3306\",\"source\":\"S1\",\"quote\":\"AOF 记录写命令\"}]}"));
         assertEquals("NO_EVIDENCE",service.ask(new KnowledgeAssistantService.Question("Redis 持久化")).state());
         verify(cloud,times(1)).generate(anyString());verify(store).finish(eq(7L),any(),eq(true));
     }
+    @Test void keepsSupportedClaimWhenAnotherClaimReversesTheSource(){
+        authorize();
+        var evidence=new KnowledgeAssistantStore.Evidence(UUID.randomUUID(),1,null,false,"Redis",
+            "AOF 记录写命令。AOF 不能保证零丢失。",null,null,null);
+        when(store.find(eq(7L),anyList(),anyInt(),anyInt())).thenReturn(List.of(evidence));
+        when(store.current(7,evidence)).thenReturn(true);
+        when(store.reserve(eq(7L),eq(9L),any(),any())).thenReturn(true);
+        when(cloud.generate(anyString())).thenReturn(JSON.parseObject("""
+            {"claims":[
+              {"text":"AOF 记录写命令","source":"S1","quote":"AOF 记录写命令"},
+              {"text":"AOF 能保证零丢失","source":"S1","quote":"AOF 不能保证零丢失"}
+            ]}
+            """));
+        var result=service.ask(new KnowledgeAssistantService.Question("AOF 有什么特点？"));
+        assertEquals("ANSWERED",result.state());
+        assertTrue(result.claims().stream().anyMatch(claim->claim.text().equals("AOF 记录写命令")));
+        assertTrue(result.claims().stream().noneMatch(claim->claim.text().contains("AOF 能保证零丢失")));
+    }
     @Test void followupUsesHistoryOnlyForContextAndRejectsOversizedHistory(){
-        authorize();var evidence=new KnowledgeAssistantStore.Evidence(UUID.randomUUID(),1,null,false,"Redis","AOF 记录写命令，恢复时重放命令。",null,null,null);
+        authorize();var evidence=new KnowledgeAssistantStore.Evidence(UUID.randomUUID(),1,null,false,"Redis","AOF 记录写命令。恢复时重放命令。",null,null,null);
         when(store.find(eq(7L),anyList(),anyInt(),anyInt())).thenReturn(List.of(evidence));when(store.current(7,evidence)).thenReturn(true);
         when(store.reserve(eq(7L),eq(9L),any(),any())).thenReturn(true);
         when(cloud.generate(anyString())).thenReturn(JSON.parseObject("{\"claims\":[{\"text\":\"AOF 记录写命令\",\"source\":\"S1\",\"quote\":\"AOF 记录写命令\"}]}"));

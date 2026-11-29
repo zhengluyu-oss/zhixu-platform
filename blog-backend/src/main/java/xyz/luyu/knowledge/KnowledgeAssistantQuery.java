@@ -65,7 +65,12 @@ final class KnowledgeAssistantQuery {
     static boolean supports(String claim,String quote,String excerpt){
         if(claim==null||claim.isBlank()||claim.length()>240||quote==null||quote.length()<4||quote.length()>240||!excerpt.contains(quote))return false;
         String text=claim.strip();
-        List<String> concepts=terms(text,null);
-        return text.length()>=4 && !concepts.isEmpty() && overlap(excerpt,concepts)*2>=concepts.size();
+        if(!text.equals(quote.strip()))return false;
+        // Keep qualifiers from the same sentence, including clauses separated by commas.
+        int start=excerpt.indexOf(quote);
+        int end=start+quote.length();
+        return (start==0||sentenceBoundary(excerpt.charAt(start-1)))
+            && (end==excerpt.length()||sentenceBoundary(excerpt.charAt(end-1))||sentenceBoundary(excerpt.charAt(end)));
     }
+    private static boolean sentenceBoundary(char value){return "。！？!?\n".indexOf(value)>=0;}
 }

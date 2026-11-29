@@ -29,14 +29,21 @@ public final class KnowledgeAssistantStore {
             }
         }
         List<Ranked> ranked=new ArrayList<>();
+        List<String> evidenceTerms=withTopicAliases(terms);
         for(Entry entry:entries.values()){
             String title=entry.content().title(),body=entry.content().body();
             Set<String> seen=new HashSet<>();
-            for(String term:terms){
-                int at=body.toLowerCase(Locale.ROOT).indexOf(term.toLowerCase(Locale.ROOT));
-                if(at<0)continue;
-                String excerpt=body.substring(Math.max(0,at-80),Math.min(body.length(),at+320)).strip();
-                if(!excerpt.isEmpty()&&seen.add(excerpt))add(ranked,new Evidence(entry.id(),entry.revision(),entry.fileVersion(),false,title,excerpt,null,null,null),terms);
+            String lowerBody=body.toLowerCase(Locale.ROOT);
+            for(String term:evidenceTerms){
+                int from=0;
+                for(int match=0;match<3;match++){
+                    int at=lowerBody.indexOf(term,from);
+                    if(at<0||at>=body.length())break;
+                    int end=Math.min(body.length(),at+320);
+                    String excerpt=body.substring(Math.max(0,at-80),end).strip();
+                    if(!excerpt.isEmpty()&&seen.add(excerpt))add(ranked,new Evidence(entry.id(),entry.revision(),entry.fileVersion(),false,title,excerpt,null,null,null),evidenceTerms);
+                    from=end;
+                }
             }
             if(seen.isEmpty()&&KnowledgeAssistantQuery.overlap(title,terms)>=Math.min(2,terms.size())&&!body.isBlank()){
                 String excerpt=body.substring(0,Math.min(320,body.length())).strip();
@@ -45,13 +52,13 @@ public final class KnowledgeAssistantStore {
             if(entry.fileVersion()!=null&&fileReady(owner,entry.id(),entry.fileVersion())){
                 var params=new org.springframework.jdbc.core.namedparam.MapSqlParameterSource("owner",owner).addValue("entry",entry.id()).addValue("file",entry.fileVersion());
                 StringBuilder predicate=new StringBuilder();
-                for(int i=0;i<terms.size();i++){if(i>0)predicate.append(" OR ");predicate.append("position(:t").append(i).append(" in lower(s.body))>0");params.addValue("t"+i,terms.get(i).toLowerCase(Locale.ROOT));}
+                for(int i=0;i<evidenceTerms.size();i++){if(i>0)predicate.append(" OR ");predicate.append("position(:t").append(i).append(" in lower(s.body))>0");params.addValue("t"+i,evidenceTerms.get(i));}
                 var segments=access.store().tx(owner,()->access.store().jdbc.query(
                     "SELECT s.body,s.page,s.from_line,s.to_line FROM knowledge.extracted_segment s WHERE s.owner_id=:owner AND s.entry_id=:entry AND s.file_version=:file AND ("+predicate+") ORDER BY s.ordinal LIMIT 8",
                     params,(r,n)->new Object[]{r.getString("body"),r.getObject("page",Integer.class),r.getObject("from_line",Integer.class),r.getObject("to_line",Integer.class)}));
-                for(Object[] row:segments){String segment=(String)row[0];int at=firstMatch(segment,terms);if(at<0)continue;
+                for(Object[] row:segments){String segment=(String)row[0];int at=firstMatch(segment,evidenceTerms);if(at<0)continue;
                     String excerpt=segment.substring(Math.max(0,at-80),Math.min(segment.length(),at+320)).strip();
-                    if(!excerpt.isEmpty()&&seen.add("file:"+excerpt))add(ranked,new Evidence(entry.id(),entry.revision(),entry.fileVersion(),true,title,excerpt,(Integer)row[1],(Integer)row[2],(Integer)row[3]),terms);
+                    if(!excerpt.isEmpty()&&seen.add("file:"+excerpt))add(ranked,new Evidence(entry.id(),entry.revision(),entry.fileVersion(),true,title,excerpt,(Integer)row[1],(Integer)row[2],(Integer)row[3]),evidenceTerms);
                 }
             }
         }
@@ -63,6 +70,16 @@ public final class KnowledgeAssistantStore {
             selected.add(new Evidence(e.entryId(),e.revision(),e.fileVersion(),e.fileSource(),e.title(),e.excerpt().substring(0,size),e.page(),e.fromLine(),e.toLine()));remaining-=size;
         }
         return List.copyOf(selected);
+    }
+    static List<String> withTopicAliases(List<String> terms){
+        var expanded=new LinkedHashSet<String>();
+        terms.forEach(term->expanded.add(term.toLowerCase(Locale.ROOT)));
+        if(expanded.contains("redis")&&(expanded.contains("持久化")||expanded.contains("落盘"))){
+            expanded.add("aof");
+            expanded.add("rdb");
+        }
+        if(expanded.contains("多模态"))expanded.add("multimodal");
+        return List.copyOf(expanded);
     }
     private static int firstMatch(String text,List<String> terms){String lower=text.toLowerCase(Locale.ROOT);int at=Integer.MAX_VALUE;for(String term:terms){int found=lower.indexOf(term.toLowerCase(Locale.ROOT));if(found>=0)at=Math.min(at,found);}return at==Integer.MAX_VALUE?-1:at;}
     private static void add(List<Ranked> ranked,Evidence evidence,List<String> terms){

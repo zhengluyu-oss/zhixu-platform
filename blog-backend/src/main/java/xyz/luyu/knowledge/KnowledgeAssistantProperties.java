@@ -22,7 +22,7 @@ public final class KnowledgeAssistantProperties {
     public boolean configured(){
         if(!enabled||apiKey.isBlank()||model.isBlank()||dataPolicy.isBlank()||dailyPerAccount<1||dailyPerAccount>100
             ||dailySite<1||dailySite>1000||maxConcurrent<1||maxConcurrent>4||maxQuestionChars<1||maxQuestionChars>500
-            ||maxEvidence<1||maxEvidence>4||maxEvidenceChars<1||maxEvidenceChars>4800
+            ||maxEvidence<1||maxEvidence>6||maxEvidenceChars<1||maxEvidenceChars>4800
             ||maxOutputTokens<1||maxOutputTokens>4096||timeoutSeconds<1||timeoutSeconds>20
             ||!Double.isFinite(minimumSimilarity)||minimumSimilarity<0||minimumSimilarity>1)return false;
         try {URI uri=URI.create(endpoint);return "https".equals(uri.getScheme())&&uri.getHost()!=null

@@ -7,10 +7,11 @@ import { sanitizePrivateDiary as sanitizeAssistantMarkdown } from '@/utils/diary
 
 const user = useUserStore()
 const available = ref(false), open = ref(false), busy = ref(false), question = ref(''), error = ref('')
+const suspended = ref(false)
 const turns = ref<{ question: string; result: AssistantAnswer }[]>([])
 const composer = ref<HTMLTextAreaElement>(), toggle = ref<HTMLButtonElement>()
 let generation = 0, checkSequence = 0, timer: ReturnType<typeof setInterval> | undefined
-function clear() { generation++; checkSequence++; available.value = false; open.value = false; busy.value = false; question.value = ''; error.value = ''; turns.value = [] }
+function clear() { generation++; checkSequence++; available.value = false; suspended.value = false; open.value = false; busy.value = false; question.value = ''; error.value = ''; turns.value = [] }
 function clearConversation() { if (busy.value) return; generation++; question.value = ''; error.value = ''; turns.value = [] }
 function recentHistory() {
   const history: { question: string; answer: string }[] = []
@@ -32,8 +33,23 @@ async function check() {
     const result = await assistantCapability()
     if (sequence !== checkSequence || user.token !== token) return
     if (!result.available) clear()
-    else available.value = true
-  } catch { if (sequence === checkSequence) clear() }
+    else {
+      suspended.value = false
+      available.value = true
+    }
+  } catch (failure) {
+    if (sequence !== checkSequence || user.token !== token) return
+    if ([401, 403].includes((failure as { status?: number }).status ?? 0)) {
+      clear()
+      return
+    }
+    if (available.value || suspended.value) {
+      generation++
+      available.value = false
+      suspended.value = true
+      busy.value = false
+    }
+  }
 }
 async function togglePanel() {
   open.value = !open.value
@@ -62,6 +78,9 @@ onBeforeUnmount(() => { clear(); clearInterval(timer); window.removeEventListene
 </script>
 
 <template>
+  <div v-if="suspended" class="assistant-shell">
+    <button type="button" class="assistant-toggle" @click="check">客服连接中断，重试</button>
+  </div>
   <div v-if="available" class="assistant-shell">
     <section v-if="open" class="assistant-panel" aria-label="知识库客服" role="dialog" aria-modal="false">
       <header><div><strong>知识库客服</strong><small>依据站内资料回答 · 请核对来源</small></div><div class="actions"><button type="button" aria-label="清空对话" :disabled="busy" @click="clearConversation">清空</button><button type="button" aria-label="关闭客服" @click="togglePanel">×</button></div></header>
