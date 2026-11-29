@@ -20,6 +20,9 @@ const coaching = ref<InstanceType<typeof CoachingPanel>>(), coachingReady = ref(
 const gate = ref('checking'), gateMessage = ref('正在确认私密日记访问资格'), account = ref('')
 const saver = new DiarySaver(diaryApi.save, () => { view.value = saver.snapshot() })
 const view = ref(saver.snapshot()), metadata = ref<DiaryEntry>(), serverConflict = ref<DiaryEntry>()
+const readingId = computed(() => route.query.mode === 'read' && typeof route.query.entry === 'string' ? route.query.entry : '')
+const readingEntry = computed(() => metadata.value?.id === readingId.value ? metadata.value : undefined)
+const readingError = ref('')
 const rows = ref<DiaryEntry[]>([]), total = ref<number | null>(null), listError = ref(''), listBusy = ref(false)
 const filter = ref<DiaryFilter>({ axis: 'created', keyword: '', page: 1, pageSize: 20, from: '', to: '', deleted: false })
 const today = new Intl.DateTimeFormat('sv-SE', { timeZone: 'Asia/Shanghai', year: 'numeric', month: '2-digit', day: '2-digit' }).format(new Date())
@@ -67,11 +70,17 @@ async function loadCalendar() {
 }
 async function readEntry(id: string) {
   const sequence = ++detailSequence, identity = account.value
+  readingError.value = ''
   try {
     const entry = await diaryApi.read(id)
     if (sequence !== detailSequence || gate.value !== 'ready' || identity !== account.value || route.query.entry !== id) return
     saver.attach(entry); metadata.value = entry; serverConflict.value = undefined; historyOpen.value = false; preview.value = false
-  } catch (error: any) { if (sequence === detailSequence) ElMessage.error(error.message || '日记读取失败') }
+  } catch (error: any) {
+    if (sequence !== detailSequence || identity !== account.value || route.query.entry !== id) return
+    const message = error.message || '日记读取失败'
+    if (readingId.value === id) readingError.value = message
+    else ElMessage.error(message)
+  }
 }
 function guardLeave(): Promise<boolean> {
   if (!saver.dirty && !pendingAction.value) return Promise.resolve(true)
@@ -89,6 +98,15 @@ async function answerLeave(action: 'save' | 'stay' | 'discard') {
   finally { leavingBusy.value = false }
 }
 async function choose(id: string) { if (id === view.value.id || !await guardLeave()) return; browsing.value = false; await router.replace({ path: '/diary', query: { entry: id } }) }
+function openReading(id: string) {
+  browsing.value = true
+  return router.push({ path: '/diary', query: { entry: id, mode: 'read' }, state: { diaryReaderOpenedFromList: true } })
+}
+function closeReading() {
+  browsing.value = true
+  if (window.history.state?.diaryReaderOpenedFromList) router.back()
+  else void router.replace({ path: '/diary' })
+}
 async function createEntry() {
   if (!await guardLeave()) return
   const id = crypto.randomUUID(); saver.attach({ id }); metadata.value = undefined; preview.value = false; serverConflict.value = undefined; historyOpen.value = false; browsing.value = false
@@ -164,11 +182,14 @@ watch(() => [user.token, user.sessionState, user.userInfo?.username], async () =
     } else {
       saver.attach({ id: '' })
       if (typeof route.query.entry === 'string' && /^[0-9a-f-]{36}$/i.test(route.query.entry)) await readEntry(route.query.entry)
+      else if (readingId.value) readingError.value = '无法识别这篇日记，请返回列表重新打开。'
     }
     await Promise.all([loadList(), loadCalendar()])
   } catch (error: any) { if (sequence === identitySequence && !disposed) { gate.value = 'unavailable'; gateMessage.value = error.message || '无法确认日记可用状态' } }
 }, { immediate: true, flush: 'sync' })
-watch(() => route.query.entry, id => { if (gate.value === 'ready' && typeof id === 'string' && id !== view.value.id) void readEntry(id) })
+watch(() => [route.query.entry, route.query.mode], ([id]) => {
+  if (gate.value === 'ready' && typeof id === 'string' && id !== view.value.id) void readEntry(id)
+})
 watch(() => view.value.savedAt, async savedAt => {
   if (!savedAt || gate.value !== 'ready') return
   const id = view.value.id, identity = account.value
@@ -176,7 +197,11 @@ watch(() => view.value.savedAt, async savedAt => {
   try { const result = await diaryApi.read(id); if (!disposed && gate.value === 'ready' && identity === account.value && id === view.value.id) metadata.value = result } catch { /* 保存ACK仍有效；元数据读取失败不覆盖草稿。 */ }
 })
 onBeforeRouteLeave(() => guardLeave())
-onBeforeRouteUpdate((to, from) => to.query.entry !== from.query.entry && to.query.entry !== view.value.id ? guardLeave() : true)
+onBeforeRouteUpdate((to, from) => (to.query.mode === 'read' && from.query.mode !== 'read') || (to.query.entry !== from.query.entry && to.query.entry !== view.value.id) ? guardLeave() : true)
+watch(readingId, id => {
+  readingError.value = ''
+  if (id) window.scrollTo(0, 0)
+}, { flush: 'sync' })
 const unregisterGuard = registerPrivateWorkspaceGuard(guardLeave)
 const beforeUnload = (event: BeforeUnloadEvent) => { if (saver.dirty || pendingAction.value) { event.preventDefault(); event.returnValue = '' } }
 const keydown = (event: KeyboardEvent) => { if ((event.ctrlKey || event.metaKey) && event.key.toLowerCase() === 's' && gate.value === 'ready') { event.preventDefault(); void save() } }
@@ -197,9 +222,31 @@ onBeforeUnmount(() => { disposed = true; identitySequence++; detailSequence++; l
 
 <template>
   <main class="diary-workspace">
-    <header class="diary-heading"><div><span class="private-label"><Lock aria-hidden="true" />站主管理</span><h1>我的日记</h1><p>记录经历，也留一点时间给自己。查看范围由后台模块权限设置。</p></div><div class="workspace-tools"><span v-if="view.dirty" class="draft-indicator">有日记修改未保存</span><el-button v-if="gate === 'ready'" type="primary" @click="workspace = 'write'; createEntry()">新建日记</el-button></div></header>
+    <header v-if="!readingId || gate !== 'ready'" class="diary-heading"><div><span class="private-label"><Lock aria-hidden="true" />站主管理</span><h1>我的日记</h1><p>记录经历，也留一点时间给自己。查看范围由后台模块权限设置。</p></div><div class="workspace-tools"><span v-if="view.dirty" class="draft-indicator">有日记修改未保存</span><el-button v-if="gate === 'ready'" type="primary" @click="workspace = 'write'; createEntry()">新建日记</el-button></div></header>
     <section v-if="gate !== 'ready'" class="diary-gate" role="status"><h2>{{ gate === 'checking' ? '正在确认访问资格' : gate === 'forbidden' ? '私密空间' : '暂时无法编辑' }}</h2><p>{{ gateMessage }}</p><a v-if="gate === 'locked'" href="/auth/login" target="_blank" rel="noopener">在新标签页登录</a><el-button @click="user.getInfo().catch(() => {})">重新确认登录与存储状态</el-button></section>
     <template v-else>
+      <section v-if="readingId" class="diary-reading" aria-label="日记阅读">
+        <nav class="diary-reading-nav" aria-label="阅读操作">
+          <button type="button" @click="closeReading">← 返回日记列表</button>
+          <RouterLink v-if="readingEntry" :to="{ path: '/diary', query: { entry: readingId } }" replace>
+            {{ readingEntry.deletedAt ? '管理已删除日记' : '编辑日记' }}
+          </RouterLink>
+        </nav>
+        <article v-if="readingEntry" class="diary-paper">
+          <header>
+            <time :datetime="readingEntry.createdAt">{{ formatTime(readingEntry.createdAt) }}</time>
+            <h1>{{ readingEntry.title || '无标题日记' }}</h1>
+            <p v-if="readingEntry.coveredFrom">记录 {{ readingEntry.coveredFrom }} 至 {{ readingEntry.coveredTo }}</p>
+          </header>
+          <MdPreview v-if="readingEntry.body.trim()" :key="readingId" :model-value="readingEntry.body" editor-id="private-diary-reading" :sanitize="sanitizePrivateDiary" no-mermaid no-katex no-highlight />
+          <p v-else class="diary-reading-state">这篇日记还没有正文。</p>
+        </article>
+        <div v-else class="diary-reading-state">
+          <p :role="readingError ? 'alert' : 'status'">{{ readingError || '正在读取日记…' }}</p>
+          <el-button v-if="readingError" @click="readEntry(readingId)">重新读取</el-button>
+        </div>
+      </section>
+      <div :hidden="!!readingId" class="diary-workspaces">
       <nav class="workspace-nav" aria-label="日记工作区">
         <button v-for="item in workspaceItems" :key="item.key" type="button" :aria-pressed="workspace === item.key" @click="workspace = item.key"><component :is="item.icon" aria-hidden="true" /><span><strong>{{ item.label }}</strong><small>{{ item.hint }}</small></span></button>
       </nav>
@@ -215,7 +262,7 @@ onBeforeUnmount(() => { disposed = true; identitySequence++; detailSequence++; l
           <h2>筛选记录</h2><form class="diary-filters" @submit.prevent="filter.page = 1; loadList()"><label>搜索标题与正文<input v-model="filter.keyword" type="search" placeholder="输入关键词" /></label><label>时间依据<select v-model="filter.axis"><option value="created">写下这篇的时间</option><option value="covered">内容记录的时间范围</option></select></label><label>开始日期<input v-model="filter.from" type="date" /></label><label>结束日期<input v-model="filter.to" type="date" /></label><p v-if="filter.axis === 'covered'" class="hint">按时间范围重叠匹配；未填写记录日期的篇目不会匹配。</p><label>每页篇数<input v-model.number="filter.pageSize" type="number" min="1" max="100" /></label><label class="checkbox"><input v-model="filter.deleted" type="checkbox" />查看已删除记录</label><el-button native-type="submit">应用筛选</el-button></form>
           </details>
           <h2>日记列表 <small v-if="total !== null">{{ total }}篇</small></h2><p v-if="listBusy" role="status">加载中…</p><div v-if="listError" role="alert"><p>{{ listError }}</p><el-button @click="loadList">重试</el-button></div><p v-else-if="!listBusy && total === 0" class="hint">此筛选下还没有记录。</p>
-          <ul class="entry-list" :aria-busy="listBusy"><li v-for="entry in rows" :key="entry.id"><button type="button" :class="{ selected: view.id === entry.id }" @click="choose(entry.id)"><strong>{{ entry.title || '无标题日记' }}</strong><span>{{ formatTime(entry.updatedAt) }}</span><small v-if="entry.coveredFrom">记录 {{ entry.coveredFrom }} 至 {{ entry.coveredTo }}</small></button></li></ul>
+          <ul class="entry-list" :aria-busy="listBusy"><li v-for="entry in rows" :key="entry.id"><button type="button" :class="{ selected: view.id === entry.id }" @click="openReading(entry.id)"><strong>{{ entry.title || '无标题日记' }}</strong><span>{{ formatTime(entry.updatedAt) }}</span><small v-if="entry.coveredFrom">记录 {{ entry.coveredFrom }} 至 {{ entry.coveredTo }}</small></button></li></ul>
           <div v-if="(total || 0) > (filter.pageSize || 20)" class="pagination"><el-button :disabled="(filter.page || 1) <= 1" @click="filter.page = (filter.page || 1) - 1; loadList()">上一页</el-button><span>{{ filter.page }} / {{ Math.max(1, Math.ceil((total || 0) / (filter.pageSize || 20))) }}</span><el-button :disabled="(filter.page || 1) * (filter.pageSize || 20) >= (total || 0)" @click="filter.page = (filter.page || 1) + 1; loadList()">下一页</el-button></div>
           <details class="export"><summary>导出已保存记录</summary><p class="hint">先选择起止日期。每次最多366天、1000篇、20MiB，不包含本地未保存修改。</p><el-button @click="exportEntries('json')">JSON</el-button><el-button @click="exportEntries('markdown')">Markdown</el-button></details>
         </aside>
@@ -240,12 +287,27 @@ onBeforeUnmount(() => { disposed = true; identitySequence++; detailSequence++; l
       <div v-show="workspace === 'review'" class="review-options" aria-label="选择复盘类型"><button type="button" :aria-pressed="reviewType === 'diary'" @click="reviewType = 'diary'">日记复盘 <small>回顾所选日记正文</small></button><button type="button" :aria-pressed="reviewType === 'period'" @click="reviewType = 'period'">周／月回顾 <small>结合目标、行动和反馈</small></button></div>
       <DiaryAiPanel v-show="workspace === 'question' || workspace === 'review' && reviewType === 'diary'" :section="workspace === 'review' ? 'review' : 'question'" :active="workspace === 'question' || workspace === 'review' && reviewType === 'diary'" :key="account" :blocked="view.state !== 'clean' || !!pendingAction || actionBusy" :entry-id="view.id" :revision="view.revision" :choices="rows.filter(e => !e.deletedAt).map(e => ({ id: e.id, title: e.title }))" :can-adopt="coachingReady" @browse-entries="workspace = 'write'; browsing = true" @open-entry="workspace = 'write'; choose($event)" @adopt-suggestion="workspace = 'goals'; coaching?.adoptExisting($event)" @section-change="workspace = $event; reviewType = 'diary'" />
       <CoachingPanel v-show="workspace === 'goals' || workspace === 'review' && reviewType === 'period'" :section="workspace === 'review' ? 'review' : 'goals'" @section-change="workspace = $event === 'review' ? 'review' : 'goals'; reviewType = 'period'" ref="coaching" :key="'coaching-' + account" :blocked="view.state !== 'clean' || !!pendingAction || actionBusy" @ready="coachingReady = $event" />
+      </div>
     </template>
     <el-dialog v-model="leaveOpen" title="还有内容或操作未获确认" :close-on-click-modal="false" :close-on-press-escape="false" :show-close="false" width="min(92vw, 480px)"><p>保存成功后再离开，或继续留在本页。放弃只清除本页待保存内容，已经发出的请求仍可能完成。</p><template #footer><el-button @click="answerLeave('stay')">继续编辑</el-button><el-button type="danger" plain :disabled="leavingBusy" @click="answerLeave('discard')">放弃并继续</el-button><el-button type="primary" :loading="leavingBusy" :disabled="gate !== 'ready' || view.state === 'conflict'" @click="answerLeave('save')">保存后继续</el-button></template></el-dialog>
   </main>
 </template>
 
 <style scoped>
+.diary-workspaces[hidden] { display: none !important; }
+.diary-reading { max-width: 52rem; margin-inline: auto; }
+.diary-reading-nav { display: flex; align-items: center; justify-content: space-between; flex-wrap: wrap; gap: .75rem; margin-bottom: 1rem; }
+.diary-reading-nav button, .diary-reading-nav a { padding: .65rem .9rem; border: 1px solid var(--el-border-color); border-radius: .5rem; background: var(--el-bg-color); color: var(--el-text-color-primary); font: inherit; text-decoration: none; cursor: pointer; }
+.diary-reading-nav button:hover, .diary-reading-nav a:hover { border-color: var(--el-color-primary); color: var(--el-color-primary); }
+.diary-paper { background: var(--el-bg-color); border: 1px solid var(--el-border-color-light); border-radius: 1rem; padding: clamp(1.25rem,5vw,3.5rem); overflow-wrap: anywhere; }
+.diary-paper header { border-bottom: 1px solid var(--el-border-color-light); padding-bottom: 1.4rem; margin-bottom: 1.5rem; }
+.diary-paper time, .diary-paper header p { color: var(--el-text-color-secondary); font-size: .875rem; }
+.diary-paper h1 { margin: .6rem 0 0; font-family: "Noto Serif SC", "Songti SC", SimSun, serif; font-size: clamp(1.8rem,5vw,3rem); line-height: 1.28; }
+.diary-paper :deep(.md-editor) { background: transparent; }
+.diary-paper :deep(.md-editor-preview-wrapper) { padding: 0; }
+.diary-paper :deep(.md-editor-preview) { color: var(--el-text-color-primary); font-size: clamp(1rem,2.5vw,1.125rem); line-height: 1.9; overflow-wrap: anywhere; }
+.diary-paper :deep(pre) { max-width: 100%; overflow: auto; }
+.diary-reading-state { padding: 1rem 0; color: var(--el-text-color-secondary); }
 .diary-workspace{max-width:1440px;margin:0 auto;padding:100px 28px 70px;color:var(--el-text-color-primary,#172c47)}
 .diary-workspace :is(button,input,select,[contenteditable]){scroll-margin-top:90px}
 .diary-heading,.save-toolbar,.pagination,.entry-actions,.editor-tabs{display:flex;align-items:center;justify-content:space-between;gap:12px;flex-wrap:wrap}.diary-heading{margin-bottom:28px}.diary-heading h1{font-size:30px;margin:0 0 8px}.diary-heading p{margin:0;color:var(--el-text-color-secondary,#65748b)}
