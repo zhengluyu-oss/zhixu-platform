@@ -1,12 +1,18 @@
 """显式 opt-in 的隔离 PostgreSQL 迁移/RLS/恢复测试，不读取任何应用配置。
 
 运行：python scripts/diary/verify-postgres.py
+加密副本演练：python scripts/diary/verify-postgres.py --encrypted-copy
 只操作本进程新建并带专属标签的容器；不安装 vector 扩展、不连接生产。
 """
+import argparse
+from datetime import datetime, timezone
+from hashlib import sha256
 import json
 import os
 from pathlib import Path
+import shutil
 import subprocess
+from tempfile import TemporaryDirectory
 import time
 
 ROOT = Path(__file__).resolve().parent
@@ -41,7 +47,87 @@ def context(owner):
     return f"BEGIN; SELECT set_config('diary.owner_id','{owner}',true);"
 
 
+def archive_command(*args, data=None):
+    result = subprocess.run(args, input=data, capture_output=True, timeout=60)
+    if result.returncode:
+        raise AssertionError(f"Archive command failed: {result.stderr[-1200:].decode('utf-8', 'replace')}")
+    return result.stdout
+
+
+def copy_verified_fixture(archive, checksum, destination):
+    # Simulated receiver. An incomplete or corrupt copy stays in staging and is discarded.
+    with TemporaryDirectory(dir=destination) as staging:
+        copy = Path(staging) / archive.name
+        copied_checksum = Path(staging) / checksum.name
+        shutil.copyfile(archive, copy)
+        shutil.copyfile(checksum, copied_checksum)
+        ciphertext = copy.read_bytes()
+        if sha256(ciphertext).hexdigest() != copied_checksum.read_text(encoding="ascii").strip():
+            raise ValueError("Replica checksum mismatch")
+        return ciphertext
+
+
+def encrypted_fixture_roundtrip(dump, age, age_keygen):
+    with TemporaryDirectory(prefix="diary-encrypted-copy-qa-") as directory:
+        root = Path(directory)
+        identity = root / "synthetic.agekey"
+        command(age_keygen, "-o", str(identity))
+        recipient = command(age_keygen, "-y", str(identity)).stdout.strip()
+        archive = root / "synthetic.dump.age"
+        archive.write_bytes(archive_command(age, "--encrypt", "--recipient", recipient, data=dump))
+        assert archive.read_bytes().startswith(b"age-encryption.org/v1\n")
+        checksum = root / "synthetic.dump.age.sha256"
+        digest = sha256(archive.read_bytes()).hexdigest()
+        checksum.write_text(digest + "\n", encoding="ascii")
+        captured_at = datetime.now(timezone.utc).isoformat(timespec="seconds")
+        destination = root / "receiver"
+        destination.mkdir()
+
+        try:
+            copy_verified_fixture(archive, checksum, root / "receiver-unavailable")
+        except FileNotFoundError:
+            pass
+        else:
+            raise AssertionError("Unavailable receiver reported a usable copy")
+
+        corrupt = root / "corrupt.dump.age"
+        ciphertext = bytearray(archive.read_bytes())
+        ciphertext[-1] ^= 1
+        corrupt.write_bytes(ciphertext)
+        try:
+            copy_verified_fixture(corrupt, checksum, destination)
+        except ValueError as failure:
+            assert str(failure) == "Replica checksum mismatch"
+        else:
+            raise AssertionError("Corrupt copy passed checksum verification")
+
+        assert sha256(archive.read_bytes()).hexdigest() == digest
+        assert checksum.read_text(encoding="ascii").strip() == digest
+        replica = copy_verified_fixture(archive, checksum, destination)
+        restored_dump = archive_command(age, "--decrypt", "--identity", str(identity), data=replica)
+        assert restored_dump == dump
+        return restored_dump, {
+            "ageVersion": command(age, "--version").stdout.strip(),
+            "capturedAtUtc": captured_at,
+            "encryptedReplicaBytes": len(replica),
+            "unavailableReceiverRejected": True,
+            "corruptReplicaRejected": True,
+            "sourceRetained": True,
+        }
+
+
 def main():
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("--encrypted-copy", action="store_true", help="requires age and age-keygen")
+    parser.add_argument("--age-bin-dir", type=Path, help="optional directory containing the age executables")
+    options = parser.parse_args()
+    age = age_keygen = None
+    if options.encrypted_copy:
+        search_path = str(options.age_bin_dir.resolve()) if options.age_bin_dir else None
+        age = shutil.which("age", path=search_path)
+        age_keygen = shutil.which("age-keygen", path=search_path)
+        if not age or not age_keygen:
+            parser.error("--encrypted-copy requires age and age-keygen on PATH or in --age-bin-dir")
     migration = (ROOT / "001-private-diary.sql").read_text(encoding="utf-8")
     identifier = None
     try:
@@ -107,6 +193,12 @@ UPDATE diary.entry SET revision=2,deleted_at=transaction_timestamp(),updated_at=
  WHERE id='00000000-0000-4000-8000-000000000002' AND owner_id=7 AND revision=1;
 INSERT INTO diary.entry_revision(entry_id,owner_id,revision,title,body,covered_from,covered_to,action,deleted)
  SELECT id,owner_id,revision,title,body,covered_from,covered_to,'DELETE',true FROM diary.entry WHERE deleted_at IS NOT NULL;
+INSERT INTO diary.mutation(owner_id,mutation_id,entry_id,action,request_digest,result_revision,saved_at)
+ VALUES
+ (7,'00000000-0000-4000-8000-000000000012','00000000-0000-4000-8000-000000000001',
+ 'SAVE',repeat('b',64),2,transaction_timestamp()),
+ (7,'00000000-0000-4000-8000-000000000013','00000000-0000-4000-8000-000000000002',
+ 'DELETE',repeat('c',64),2,transaction_timestamp());
 COMMIT;
 """, runtime=True)
         # 失败事务不会留下正文或半套迁移。
@@ -139,24 +231,33 @@ SELECT jsonb_build_object(
                 break
             time.sleep(0.5)
         assert json.loads(sql(snapshot_query).stdout) == before
-        command("docker", "exec", NAME, "pg_dump", "-U", "postgres", "-d", "diary_qa", "-Fc", "-f", "/tmp/diary.dump")
+        dump = archive_command("docker", "exec", NAME, "pg_dump", "-U", "postgres", "-d", "diary_qa", "-Fc")
+        encrypted_copy = None
+        if age and age_keygen:
+            dump, encrypted_copy = encrypted_fixture_roundtrip(dump, age, age_keygen)
         sql("CREATE DATABASE diary_restored OWNER diary_migrator;")
         started = time.monotonic()
-        command("docker", "exec", NAME, "pg_restore", "-U", "postgres", "--exit-on-error", "-d", "diary_restored", "/tmp/diary.dump")
+        archive_command("docker", "exec", "-i", NAME, "pg_restore", "-U", "postgres",
+                        "--exit-on-error", "--single-transaction", "-d", "diary_restored", data=dump)
         assert json.loads(sql(snapshot_query, database="diary_restored").stdout) == before
         sql(migration, database="diary_restored")
-        check(context(8) + "SELECT count(*) FROM diary.entry; COMMIT;", "8\n0", runtime=True, database="diary_restored")
-        check(context(7) + "SELECT count(*) FROM diary.entry; COMMIT;", "7\n2", runtime=True, database="diary_restored")
+        for table, expected in (("entry", "2"), ("entry_revision", "4"), ("mutation", "3")):
+            check(f"SELECT count(*) FROM diary.{table};", "0", runtime=True, database="diary_restored")
+            check(context(8) + f"SELECT count(*) FROM diary.{table}; COMMIT;", "8\n0", runtime=True, database="diary_restored")
+            check(context(7) + f"SELECT count(*) FROM diary.{table}; COMMIT;", "7\n" + expected,
+                  runtime=True, database="diary_restored")
         check("SELECT count(*) FROM pg_class c JOIN pg_namespace n ON n.oid=c.relnamespace "
               "WHERE n.nspname='diary' AND c.relname IN ('entry','entry_revision','mutation') "
               "AND c.relrowsecurity AND c.relforcerowsecurity", "3", database="diary_restored")
         print(json.dumps({"status": "passed", "postgres": sql("SHOW server_version").stdout.strip(),
                           "image": IMAGE, "restoreSeconds": round(time.monotonic()-started, 3),
+                          "encryptedCopy": encrypted_copy,
                           "checks": ["initial/repeated migration", "runtime role/RLS on all tables",
                                      "same-day entries", "nullable date range constraint", "immutable history",
                                      "transaction rollback", "migration failure rollback", "incompatible schema refusal",
                                      "restart persistence", "pg_restore exact snapshots and isolation"],
-                          "notCovered": ["application/JDBC concurrency", "API mutation replay", "encrypted production backups"]},
+                          "notCovered": ["application/JDBC concurrency", "API mutation replay", "actual off-host delivery",
+                                         "production backups and derived AI/coaching schemas"]},
                          ensure_ascii=False))
     finally:
         if identifier:

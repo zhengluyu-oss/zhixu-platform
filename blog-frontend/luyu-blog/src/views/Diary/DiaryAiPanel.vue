@@ -27,6 +27,13 @@ const visibleReport = computed(() => report.value && (reviewing.value ? report.v
 const visibleJob = computed(() => job.value && job.value.state !== 'SUCCEEDED' && (reviewing.value ? job.value.kind === 'REVIEW' : job.value.kind === 'QUESTION'))
 const ready = computed(() => !!index.value && index.value.coverage.total === index.value.coverage.indexed && !index.value.coverage.failed)
 const scopeLabel = computed(() => mode.value === 'range' ? '按日期范围' : mode.value === 'selected' ? `已选 ${ids.value.split(' ').filter(Boolean).length} 篇` : reviewing.value ? '当前篇日记' : '全部已保存日记')
+const previewDates = computed(() => {
+  const records = preview.value?.records ?? []
+  const dated = records.filter(record => record.coveredFrom && record.coveredTo)
+  const starts = dated.map(record => record.coveredFrom!).sort()
+  const ends = dated.map(record => record.coveredTo!).sort()
+  return { from: starts[0], to: ends.at(-1), undated: records.length - dated.length }
+})
 const taskTitle = computed(() => {
   const noun = job.value?.kind === 'REVIEW' ? '复盘' : '回答'
   return ({ QUEUED: `正在等待生成${noun}`, RUNNING: `正在生成${noun}`, SUCCEEDED: `${noun}已生成`, FAILED: `这次${noun}没有完成`, UNCERTAIN: '请求结果暂未确认', STALE: '资料已变化，请重新生成', CANCELED: '本次任务已取消' } as Record<string, string>)[job.value?.state || ''] || '正在确认任务状态'
@@ -152,6 +159,8 @@ onBeforeUnmount(() => { disposed = true; epoch++; clearTimeout(timer); capabilit
           <div class="composer-title"><DocumentChecked v-if="reviewing" aria-hidden="true" /><ChatDotRound v-else aria-hidden="true" /><h3>{{ reviewing ? '选择复盘资料' : '你想了解什么？' }}</h3></div>
           <details class="scope-details" :open="reviewing">
             <summary>资料范围 <span>{{ scopeLabel }}</span></summary>
+            <p v-if="mode === 'range'" class="composer-help">{{ axis === 'created' ? '按写作日期筛选' : '按内容日期筛选，未填写内容日期的日记不会纳入' }} · {{ from || '未选开始日期' }} 至 {{ to || '未选结束日期' }}</p>
+            <p v-if="!reviewing && index && !ready" class="composer-help">全库还有 {{ index.coverage.total - index.coverage.indexed }} 篇未完成索引，其中 {{ index.coverage.failed }} 篇索引异常。仅检索当前版本已完成索引的日记。</p>
             <fieldset :disabled="busy || running || !!pending"><legend class="sr-only">资料范围</legend>
               <label>选择方式<select v-model="mode"><option value="current">{{ reviewing ? '当前篇日记' : '全部已保存日记' }}</option><option value="range">按日期范围</option><option value="selected">指定多篇</option></select></label>
               <div v-if="mode === 'selected'"><p>已选 {{ ids.split(' ').filter(Boolean).length }} / 40 篇</p><small>下方列出查阅区域当前页的日记。可以先筛选或翻页，再继续勾选；已有选择会保留。</small><label v-for="entry in choices" :key="entry.id" class="check-label"><input type="checkbox" :data-entry-id="entry.id" :checked="ids.split(' ').includes(entry.id)" @change="selectEntry(entry.id)" />{{ entry.title || '无标题日记' }}</label><el-button v-if="ids" @click="ids = ''">清空选择</el-button></div>
@@ -174,6 +183,7 @@ onBeforeUnmount(() => { disposed = true; epoch++; clearTimeout(timer); capabilit
             </div>
             <el-button :disabled="!canSubmit" :loading="previewing" @click="previewReview">{{ previewing ? '正在读取完整范围…' : '预览完整范围' }}</el-button>
             <p v-if="error" class="review-preview-status" role="alert">{{ error }}</p>
+            <p v-if="preview" class="composer-help">预览材料的内容日期 {{ previewDates.from ? `${previewDates.from} 至 ${previewDates.to}` : '未填写' }}<span v-if="previewDates.undated"> · {{ previewDates.undated }} 篇未填内容日期</span></p>
             <div v-if="preview" class="ai-preview"><h4>本次将分析</h4><strong>{{ preview.entries }} 篇 · 输入预算约 {{ preview.characters }} 字符</strong><details><summary>查看所选篇目</summary><ul><li v-for="entry in preview.records" :key="entry.id">{{ entry.title || '无标题日记' }}</li></ul></details><p>{{ preview.limitation }}</p><el-button type="primary" :disabled="!canSubmit" @click="submit('reviews')">确认范围并手动生成</el-button></div>
           </div>
           <div v-if="pending" class="ai-pending" role="status"><h4>请求结果待确认</h4><p>提交结果未确认，重试会使用原请求标识。先确认这次请求，再更换内容。</p><el-button :disabled="busy || blocked" @click="submit(pending.kind)">重试原请求</el-button></div>

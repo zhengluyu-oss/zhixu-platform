@@ -5,13 +5,14 @@
 ## 访问与数据范围
 
 - 前台以站主账号登录后，从用户菜单进入“我的日记”，也可访问 `https://www.zhengluyu.com/diary`。后台登录与前台登录仍沿用各自入口。
-- 站主通过现有 MySQL 中的账号记录核实，绑定用户 ID 为 1。仅本人可用，不依据 ADMIN 角色向其他账号放权。
-- PostgreSQL 只保存日记、不可变历史和幂等结果；原有账号、文章、菜单及权限继续使用 MySQL。
-- 日记按篇保存，可同日多篇；内容起止日期成对选填，一篇可以记录多天。没有开启模型调用、向量库或 RAG。
+- 站主通过现有 MySQL 中的账号记录核实，绑定用户 ID 为 1。编辑、删除、恢复、导出、索引和 AI 生成仍仅限该站主账号，其他管理员也不能执行这些操作。
+- 统一模块策略允许已获授权的读者查看站主当前未删除的日记、日历及可展示分析。明确开启公开策略会允许匿名查看。共享读取、撤权和接口范围见 [日记模块权限](../../docs/diary/module-access.md)。
+- PostgreSQL 保存日记、不可变历史和幂等结果，以及后续加入的分析、目标、对话和向量数据。原有账号、文章、菜单及权限继续使用 MySQL。
+- 日记按篇保存，可同日多篇。内容起止日期成对选填，一篇可以记录多天。
 
 ## 数据库和应用
 
-- Ubuntu 软件源 PostgreSQL 16.15；独立实例服务 `postgresql@16-main`，持久数据目录 `/var/lib/postgresql/16/main`，数据库 `diary_db`。
+- Ubuntu 软件源 PostgreSQL 16.15。独立实例服务 `postgresql@16-main`，持久数据目录 `/var/lib/postgresql/16/main`，数据库 `diary_db`。2026-12-01 只读核对确认该库含 `diary`、`diary_ai`、`diary_coaching`、`diary_conversation`、`diary_vector` schema，监听仍限于回环地址。
 - 仅监听 `127.0.0.1:5432`。运行连接使用 SCRAM-SHA-256；本地 postgres 管理使用系统账号 peer 验证，其他连接拒绝。
 - `diary_migrator` 保持 NOLOGIN，迁移由本机 postgres 管理连接以该角色执行。`diary_runtime` 使用独立随机密码，没有超级用户、建库、建角色、角色成员或 BYPASSRLS 权限，也不拥有日记表。
 - 运行账号不能创建 schema 对象，不能修改或删除历史、幂等结果；entry、entry_revision、mutation 全部启用且强制 RLS。
@@ -31,14 +32,18 @@
 - 备份脚本 `/usr/local/sbin/luyu-diary-backup`，仓库对应 `scripts/diary/backup-production.sh`。
 - `luyu-diary-backup.timer` 每天北京时间 03:30 触发，随机延迟最多 10 分钟，错过运行时补执行。`luyu-diary-backup.service` 的成功/失败通过 systemd 状态和日志查看。
 - pg_dump custom 格式通过管道直接交给 age 加密，不在磁盘落明文 dump。服务器仅保存 age 加密公钥，私钥不常驻服务器。
-- 服务器目录 `/root/luyu-diary-backups/` 权限 0700，加密文件及 SHA256 受限存放，自动保留 14 天。仅删除该目录中本脚本命名规则的过期加密备份，不清理数据库或其他备份。
-- 本次加密副本和验收报告另存站主 Windows 电脑的“文档/私密日记备份”。备份身份文件在站主本机 `.ssh/luyu-diary-backup-age.key`，NTFS 权限限当前用户及 SYSTEM。应单独妥善备份此密钥；丢失后不能解密已有备份。
-- **每日自动任务目前只生成服务器上的加密备份；离机复制只完成了本次快照，尚未自动化后续离机同步。** 不应把同机多代备份视为持续离机备份。
+- 服务器目录 `/root/luyu-diary-backups/` 权限 0700，加密文件及 SHA256 受限存放。现行脚本通过 `find -mtime +14` 清理符合本脚本命名规则的过期备份。
+- 2026-12-01 只读核对：定时任务启用，最新一次于北京时间 03:34:14 触发且成功退出，最新加密副本写入于 03:34:18，目录内共 16 份加密副本。
+- 2026-10-15 验收曾将一份加密副本另存站主 Windows 电脑的“文档/私密日记备份”。解密私钥由站主单独保管。持续离机复制尚未确认启用，须先确定独立存储目标、访问范围和留存规则。
 - 恢复必须先创建隔离新库、重建必要角色，再用 age 解密管道输入 `pg_restore --exit-on-error --single-transaction`。恢复后执行原迁移的结构指纹检查，并验证 RLS、完整历史和幂等结果。不得覆盖在线 `diary_db`。
 
 手动备份：`sudo systemctl start luyu-diary-backup.service`。查看结果：`sudo systemctl status luyu-diary-backup.service`；查看调度：`systemctl list-timers luyu-diary-backup.timer`。
 
-## 本次真实验收
+合成恢复演练使用 `python scripts/diary/verify-postgres.py --encrypted-copy`。环境需有 Docker、age 和 age-keygen。脚本用一次性密钥和虚构数据验证模拟接收失败、SHA256 不符拒绝、解密恢复、核心日记三表及 RLS，输出副本捕获时间和恢复耗时。模拟传输使用本机临时目录。生产目的地和 AI 等派生 schema 的完整恢复需单独验证。
+
+2026-12-01 19:28:15（北京时间）捕获的合成副本为 13,247 字节（age v1.1.1）。模拟接收失败与损坏副本均被拒绝，源文件校验保持一致。隔离 PostgreSQL 16.14 的恢复和校验合计 1.791 秒，2 条日记（含 1 条删除标记）、4 份历史及 3 条幂等结果与源一致。无归属和其他归属均无法读取这三表。
+
+## 2026-10-15 首次生产验收
 
 1. 初次迁移与重复执行结构指纹验证通过；运行角色无 owner 时不可见，owner 1 可见，切换 owner 2 后不可见，事务结束身份不残留。
 2. 经正式 HTTPS API 验证本人资格、创建/修改、原请求重试、409 版本冲突、中文及 emoji、跨天记录范围、重叠日期筛选、历史、删除与恢复。

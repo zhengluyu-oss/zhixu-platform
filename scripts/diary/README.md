@@ -64,3 +64,7 @@ JSON/Markdown ZIP导出只包含已提交、未删除的当前记录；需选起
 - `scripts/rebuild-code-index.ps1` 恢复索引缓冲池，不修改机器全局内存配置。完成后完整检查图谱变更，不能把partial/truncated输出视为通过。
 
 源码装配依据：[Spring Boot 4 数据源配置](https://docs.spring.io/spring-boot/4.0/how-to/data-access.html)。测试结果与剩余限制见本变更的implementation-evidence.md，不能以构建成功代替交互/恢复/生产验收。
+
+### 日记阅读发布回归
+
+前端执行 `corepack pnpm build` 后，以 Vite preview 在本机启动构建产物。从仓库根目录运行 `node scripts/diary/reading-reliability-ui-qa.mjs`。用 `DIARY_UI_PORT` 指向该服务，安装 Playwright 和 Chromium，或用 `PLAYWRIGHT_MODULE` 与 `PLAYWRIGHT_CHROMIUM_EXECUTABLE` 指向现有安装。脚本以虚构日记拦截接口，覆盖阅读零写入、慢响应切换、确认版本冲突、手机返回及读者会话变化。

@@ -77,11 +77,27 @@ public final class DiaryAiIndex {
         return store.snapshot(owner,()->{
             Coverage coverage=coverage(owner,profile,request.scope());
             if(coverage.total()!=coverage.indexed() && !request.allowPartialIndex())throw new DiaryFailure(409,"部分日记尚未索引，请建立索引或明确选择部分资料");
-            var f=store.filter(owner,request.scope());var v=f.parameters();v.put("profile",profile);v.put("dimensions",p.getDimensions());v.put("vector",Arrays.toString(vector));v.put("question",request.question());v.put("threshold",p.getMinimumSimilarity());
+            var f=store.filter(owner,request.scope());var v=f.parameters();v.put("profile",profile);v.put("dimensions",p.getDimensions());v.put("vector",Arrays.toString(vector));v.put("threshold",p.getMinimumSimilarity());
             String base="WITH eligible AS MATERIALIZED(SELECT c.*,e.title,e.covered_from,e.covered_to,e.created_at,substring(e.body FROM c.start_cp+1 FOR c.end_cp-c.start_cp) fragment FROM diary_ai.chunk c JOIN diary_ai.entry_index i ON i.owner_id=c.owner_id AND i.entry_id=c.entry_id AND i.profile_id=c.profile_id AND i.source_revision=c.source_revision AND i.status='READY' JOIN diary.entry e ON e.owner_id=c.owner_id AND e.id=c.entry_id AND e.revision=c.source_revision WHERE "+f.where()+" AND c.profile_id=:profile AND c.dimensions=:dimensions),scored AS MATERIALIZED(SELECT *,1-(embedding OPERATOR(diary_vector.<=>) CAST(:vector AS diary_vector.vector)) similarity FROM eligible) ";
             org.springframework.jdbc.core.RowMapper<Candidate> mapper=(r,n)->new Candidate(r.getObject("entry_id",UUID.class),r.getLong("source_revision"),r.getString("title"),r.getObject("covered_from",java.time.LocalDate.class),r.getObject("covered_to",java.time.LocalDate.class),r.getTimestamp("created_at").toInstant(),r.getInt("start_cp"),r.getInt("end_cp"),r.getString("fragment"),r.getString("text_hash"));
             var semantic=store.jdbc.query(base+"SELECT * FROM scored WHERE similarity>=:threshold ORDER BY similarity DESC,entry_id,chunk_index LIMIT 64",v,mapper);
-            var lexical=store.jdbc.query(base+"SELECT * FROM scored WHERE strpos(lower(title||E'\\n'||fragment),lower(:question))>0 ORDER BY similarity DESC,entry_id,chunk_index LIMIT 64",v,mapper);
+            var terms=DiaryRetrievalTerms.fromQuestion(request.question());
+            var lexical=List.<Candidate>of();
+            if(!terms.isEmpty()) {
+                v.put("terms",terms);
+                lexical=store.jdbc.query(base+"""
+                    SELECT s.* FROM scored s
+                    CROSS JOIN LATERAL (
+                        SELECT sum(char_length(t.term) * CASE
+                            WHEN strpos(lower(s.title),t.term)>0 THEN 2
+                            WHEN strpos(lower(s.fragment),t.term)>0 THEN 1
+                            ELSE 0 END) AS relevance
+                        FROM unnest(ARRAY[:terms]::text[]) t(term)
+                    ) hits
+                    WHERE hits.relevance>0
+                    ORDER BY hits.relevance DESC,similarity DESC,entry_id,chunk_index LIMIT 64
+                    """,v,mapper);
+            }
             Map<Candidate,Double> ranking=new HashMap<>();
             for(var list:List.of(semantic,lexical))for(int i=0;i<list.size();i++)ranking.merge(list.get(i),1.0/(60+i+1),Double::sum);
             var ordered=ranking.entrySet().stream().sorted(Map.Entry.<Candidate,Double>comparingByValue().reversed().thenComparing(e->e.getKey().id).thenComparingInt(e->e.getKey().start)).toList();

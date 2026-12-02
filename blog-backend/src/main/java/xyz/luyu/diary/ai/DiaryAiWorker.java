@@ -104,7 +104,14 @@ public final class DiaryAiWorker {
             diagnosticSources=sources.stream().map(s->new DiaryDiagnostics.Source(s.sourceId(),"D",s.entryId(),s.revision(),s.text())).toList();
             store.usage(owner,generation.inputTokens(),generation.outputTokens());check(work);
             String hydrated=catalog.hydrate(generation.content());
-            DiaryValidation.check(hydrated,sources.stream().map(s->new DiaryValidation.Evidence(s.sourceId(),s.text(),"D")).toList(),work.kind().name());
+            try {
+                DiaryValidation.check(hydrated,sources.stream().map(s->new DiaryValidation.Evidence(s.sourceId(),s.text(),"D")).toList(),work.kind().name());
+            } catch(DiaryValidation.Issue issue) {
+                if(issue.reason()!=DiaryValidation.Reason.FACT_CONTRADICTION)throw issue;
+                store.complete(owner,work,token,sources,DiaryAiEvidence.insufficient(),partial);
+                DiaryAiAudit.event(work.id(),work.kind().name(),"COMPLETE",issue.reason().name(),elapsed(started),inputTokens,outputTokens,sent);
+                return;
+            }
             Result result;
             try {result=DiaryAiEvidence.validate(hydrated,sources,work.kind());}
             catch(DiaryAiCloud.Failure invalid){throw DiaryValidation.unknown();}

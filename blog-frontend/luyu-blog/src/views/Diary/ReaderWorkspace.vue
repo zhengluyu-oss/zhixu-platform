@@ -1,22 +1,26 @@
 <script setup lang="ts">
-import { computed, nextTick, onBeforeUnmount, ref, watch } from 'vue'
-import { MdPreview } from 'md-editor-v3'
-import 'md-editor-v3/lib/style.css'
+import { computed, nextTick, onBeforeUnmount, onMounted, ref, watch } from 'vue'
+import { useRoute, useRouter } from 'vue-router'
 import { diaryReadRequest, type DiaryPage } from '@/utils/diary-api'
 import type { DiaryEntry } from '@/utils/diary-save'
-import { sanitizePrivateDiary } from '@/utils/diary-preview'
 import DiaryAiResult from './DiaryAiResult.vue'
+import DiaryReadingView from './DiaryReadingView.vue'
 import type { AiReport, AiResult } from '@/utils/diary-ai-api'
 
 type Tab = 'entries' | 'ai' | 'period' | 'goals' | 'actions' | 'feedback'
-interface Summary { id: string; kind?: string; model?: string; createdAt?: string; content?: Record<string, unknown>; updatedAt?: string }
+interface Summary { id: string; title?: string; kind?: string; model?: string; createdAt?: string; content?: Record<string, unknown>; updatedAt?: string }
 interface Report { id: string; kind: string; result: AiResult & Record<string, any>; sources: { sourceId: string; entryId?: string; title: string; text: string }[]; model: string; createdAt: string }
 const tabs: { key: Tab; label: string }[] = [{ key: 'entries', label: '日记' }, { key: 'ai', label: '问答与复盘' }, { key: 'period', label: '期间复盘' }, { key: 'goals', label: '目标' }, { key: 'actions', label: '行动' }, { key: 'feedback', label: '实际反馈' }]
+const route = useRoute(), router = useRouter()
+const readingId = computed(() => route.path === '/diary' && route.query.mode === 'read' && typeof route.query.entry === 'string' ? route.query.entry.toLowerCase() : '')
 const tab = ref<Tab>('entries'), rows = ref<Summary[]>([]), page = ref(1), total = ref(0)
-const busy = ref(false), detailBusy = ref(false), error = ref(''), entry = ref<DiaryEntry>(), report = ref<Report>()
+const busy = ref(false), detailBusy = ref(false), error = ref(''), report = ref<Report>()
+const readingEntry = ref<DiaryEntry>(), readingError = ref(''), accessLost = ref(false)
+const listPanel = ref<HTMLElement>()
 const keyword = ref(''), axis = ref<'created' | 'covered'>('created'), from = ref(''), to = ref(''), month = ref('')
 const calendar = ref<{ date: string; count: number }[]>([])
-let listSequence = 0, detailSequence = 0, disposed = false
+let listSequence = 0, detailSequence = 0, readingSequence = 0, calendarSequence = 0, disposed = false
+let returnPosition: { trigger?: HTMLElement; scrollTop: number } | undefined
 const format = (value?: string) => value ? new Date(value).toLocaleString('zh-CN', { timeZone: 'Asia/Shanghai', dateStyle: 'medium' }) : ''
 const reportLabels: Record<string, string> = { QUESTION: '历史问答', REVIEW: '日记复盘', PERIOD: '期间复盘' }
 const contentLabels: Record<string, string> = { title: '目标', outcome: '期望结果', criterion: '衡量标准', startOn: '开始日期', targetOn: '目标日期', state: '状态', text: '行动计划', plannedOn: '计划日期', execution: '执行情况', effect: '效果', occurredOn: '实际日期', note: '本人反馈' }
@@ -24,47 +28,133 @@ const values: Record<string, string> = { ACTIVE: '进行中', PAUSED: '暂停', 
 const displayValue = (value: unknown) => values[String(value)] || String(value ?? '未填写')
 const aiReport = computed<AiReport | undefined>(() => report.value ? ({ ...report.value, partial: false, result: JSON.stringify(report.value.result), sources: report.value.sources.map(s => ({ ...s, entryId: s.entryId || '', revision: 0, start: 0, end: 0 })) }) : undefined)
 async function load() {
+  if (accessLost.value || disposed) return
   const seq = ++listSequence; ++detailSequence
-  rows.value = []; entry.value = undefined; report.value = undefined; total.value = 0; busy.value = true; detailBusy.value = false; error.value = ''
+  rows.value = []; report.value = undefined; total.value = 0; busy.value = true; detailBusy.value = false; error.value = ''
   try {
     const response = tab.value === 'entries'
       ? await diaryReadRequest<DiaryPage<Summary>>('POST', '/entries/search', { axis: axis.value, from: from.value || null, to: to.value || null, keyword: keyword.value, page: page.value, pageSize: 20, deleted: false })
       : await diaryReadRequest<DiaryPage<Summary>>('GET', (['ai', 'period'].includes(tab.value) ? '/reports/' : '/coaching/') + tab.value + '?page=' + page.value)
     if (disposed || seq !== listSequence) return
     rows.value = response.records; total.value = response.total
-  } catch (failure: any) { if (!disposed && seq === listSequence) error.value = failure.message || '读取失败，请重试。' }
+  } catch (failure: unknown) { if (!disposed && seq === listSequence) error.value = failure instanceof Error ? failure.message : '读取失败，请重试。' }
   finally { if (seq === listSequence) busy.value = false }
 }
-async function open(row: Summary) {
-  if (!['entries', 'ai', 'period'].includes(tab.value)) return
-  const seq = ++detailSequence; const scope = listSequence
-  entry.value = undefined; report.value = undefined; detailBusy.value = true; error.value = ''
+
+function rememberListPosition(trigger?: HTMLElement) {
+  returnPosition = { trigger, scrollTop: listPanel.value?.scrollTop ?? 0 }
+}
+
+async function openReading(id: string, trigger?: HTMLElement) {
+  if (accessLost.value || disposed) return
+  rememberListPosition(trigger)
+  await router.push({ path: '/diary', query: { entry: id, mode: 'read' }, state: { diaryReaderOpenedFromReader: true } })
+}
+
+function closeReading() {
+  if (window.history.state?.diaryReaderOpenedFromReader) router.back()
+  else void router.replace({ path: '/diary' })
+}
+
+async function readEntry(id: string) {
+  if (accessLost.value || disposed || id !== readingId.value) return
+  const seq = ++readingSequence
+  readingEntry.value = undefined
+  readingError.value = ''
+  if (!/^[a-f0-9]{8}(?:-[a-f0-9]{4}){3}-[a-f0-9]{12}$/.test(id)) {
+    readingError.value = '无法识别这篇日记，请返回列表重新打开。'
+    return
+  }
   try {
-    if (tab.value === 'entries') {
-      const value = await diaryReadRequest<DiaryEntry>('GET', '/entries/' + encodeURIComponent(row.id))
-      if (!disposed && seq === detailSequence && scope === listSequence) entry.value = value
-    } else {
-      const value = await diaryReadRequest<Report>('GET', '/reports/' + tab.value + '/' + encodeURIComponent(row.id))
-      if (!disposed && seq === detailSequence && scope === listSequence) report.value = value
-    }
-  } catch (failure: any) { if (!disposed && seq === detailSequence) error.value = failure.message || '内容已变化或不可查看。' }
+    const value = await diaryReadRequest<DiaryEntry>('GET', '/entries/' + encodeURIComponent(id))
+    if (disposed || seq !== readingSequence || id !== readingId.value) return
+    if (!value || value.id !== id || value.deletedAt) throw new Error('这篇日记已不可查看。')
+    readingEntry.value = value
+  } catch (failure: unknown) {
+    if (disposed || seq !== readingSequence || id !== readingId.value) return
+    readingError.value = failure instanceof Error ? failure.message : '读取日记失败，请重试。'
+  }
+}
+
+async function open(row: Summary, target: EventTarget | null) {
+  if (accessLost.value || disposed) return
+  if (tab.value === 'entries') {
+    await openReading(row.id, target instanceof HTMLElement ? target : undefined)
+    return
+  }
+  const reportTab = tab.value
+  if (reportTab !== 'ai' && reportTab !== 'period') return
+  const seq = ++detailSequence
+  report.value = undefined
+  detailBusy.value = true
+  error.value = ''
+  try {
+    const value = await diaryReadRequest<Report>('GET', '/reports/' + reportTab + '/' + encodeURIComponent(row.id))
+    if (!disposed && seq === detailSequence) report.value = value
+  } catch (failure: unknown) { if (!disposed && seq === detailSequence) error.value = failure instanceof Error ? failure.message : '内容已变化或不可查看。' }
   finally { if (seq === detailSequence) detailBusy.value = false }
 }
+
 async function loadCalendar() {
-  const selected = month.value; calendar.value = []
+  if (accessLost.value || disposed) return
+  const seq = ++calendarSequence
+  const selected = month.value
+  calendar.value = []
   if (!/^\d{4}-\d{2}$/.test(selected)) return
-  try { const value = await diaryReadRequest<{ date: string; count: number }[]>('GET', '/calendar?month=' + selected); if (!disposed && selected === month.value) calendar.value = value }
-  catch { if (!disposed) error.value = '日历读取失败，请重试。' }
+  try {
+    const value = await diaryReadRequest<{ date: string; count: number }[]>('GET', '/calendar?month=' + selected)
+    if (!disposed && seq === calendarSequence) calendar.value = value
+  } catch { if (!disposed && seq === calendarSequence) error.value = '日历读取失败，请重试。' }
 }
 async function locate(source: { entryId: string }) {
   if (!source.entryId) return
-  tab.value = 'entries'; await nextTick(); await open({ id: source.entryId })
+  await openReading(source.entryId, document.activeElement instanceof HTMLElement ? document.activeElement : undefined)
 }
-watch(tab, () => { page.value = 1; void load() }, { immediate: true })
-onBeforeUnmount(() => { disposed = true; listSequence++; detailSequence++; rows.value = []; entry.value = undefined; report.value = undefined; calendar.value = [] })
+
+function clearReader() {
+  accessLost.value = true
+  listSequence++; detailSequence++; readingSequence++; calendarSequence++
+  rows.value = []; report.value = undefined; readingEntry.value = undefined
+  calendar.value = []; returnPosition = undefined
+  error.value = ''; readingError.value = ''
+  keyword.value = ''; from.value = ''; to.value = ''; month.value = ''
+}
+function recheckAccess() { window.location.reload() }
+
+watch(tab, () => { page.value = 1; void load() }, { immediate: !readingId.value })
+watch(readingId, async id => {
+  if (id) {
+    await readEntry(id)
+    return
+  }
+  readingSequence++
+  readingEntry.value = undefined
+  readingError.value = ''
+  if (!listSequence) void load()
+  await nextTick()
+  if (disposed || accessLost.value || readingId.value) return
+  const position = returnPosition
+  returnPosition = undefined
+  if (position && listPanel.value) listPanel.value.scrollTop = position.scrollTop
+  const target = position?.trigger?.isConnected ? position.trigger : listPanel.value
+  target?.focus({ preventScroll: true })
+}, { immediate: !!readingId.value })
+onMounted(() => window.addEventListener('diary-session-invalid', clearReader))
+onBeforeUnmount(() => {
+  disposed = true
+  window.removeEventListener('diary-session-invalid', clearReader)
+  clearReader()
+})
 </script>
 <template>
   <main class="diary-reader">
+    <section v-if="accessLost" class="reader-error" role="alert">
+      <p>当前无法确认日记访问权限。</p>
+      <el-button @click="recheckAccess">重新检查访问权限</el-button>
+    </section>
+    <template v-else>
+    <DiaryReadingView v-if="readingId" :entry-id="readingId" :entry="readingEntry" :error="readingError" @back="closeReading" @retry="readEntry(readingId)" />
+    <div :hidden="!!readingId" class="reader-lists">
     <header class="reader-heading"><div><p class="reader-eyebrow">记录与回看</p><h1>我的日记</h1><p>阅读站主的经历、思考和已经生成的分析。</p></div><span class="readonly-badge">只读浏览</span></header>
     <nav class="reader-tabs" aria-label="日记内容分类"><button v-for="item in tabs" :key="item.key" :aria-current="tab === item.key ? 'page' : undefined" @click="tab = item.key">{{ item.label }}</button></nav>
     <form v-if="tab === 'entries'" class="reader-filters" @submit.prevent="page = 1; load()">
@@ -74,18 +164,17 @@ onBeforeUnmount(() => { disposed = true; listSequence++; detailSequence++; rows.
       <details><summary>按写作月份查阅</summary><label>月份<input v-model="month" type="month" @change="loadCalendar" /></label><p v-for="day in calendar" :key="day.date">{{ day.date }} · {{ day.count }} 篇</p></details>
     </form>
     <div v-if="error" class="reader-error" role="alert"><p>{{ error }}</p><el-button @click="load">重新读取</el-button></div>
-    <div class="reader-layout" :class="{ 'records-only': ['goals', 'actions', 'feedback'].includes(tab) }">
-      <section class="reader-list" aria-label="记录列表" :aria-busy="busy">
+    <div class="reader-layout" :class="{ 'records-only': tab !== 'ai' && tab !== 'period' }">
+      <section ref="listPanel" class="reader-list" aria-label="记录列表" :aria-busy="busy" tabindex="-1">
         <h2>{{ tabs.find(item => item.key === tab)?.label }} <small>{{ total }} 条</small></h2><p v-if="busy" role="status">正在读取…</p><p v-else-if="!rows.length && !error">暂无可查看的内容。</p>
         <template v-for="row in rows" :key="row.id">
           <article v-if="row.content" class="coaching-read-row"><dl><template v-for="(value, key) in row.content" :key="key"><template v-if="contentLabels[key]"><dt>{{ contentLabels[key] }}</dt><dd>{{ displayValue(value) }}</dd></template></template></dl><small>{{ format(row.updatedAt) }}</small></article>
-          <button v-else class="reader-row" :class="{ selected: entry?.id === row.id || report?.id === row.id }" @click="open(row)"><strong>{{ (row as any).title || reportLabels[row.kind || ''] || '无标题日记' }}</strong><span>{{ format(row.createdAt) }}</span></button>
+          <button v-else type="button" class="reader-row" :class="{ selected: report?.id === row.id }" @click="open(row, $event.currentTarget)"><strong>{{ row.title || reportLabels[row.kind || ''] || '无标题日记' }}</strong><span>{{ format(row.createdAt) }}</span></button>
         </template>
         <div v-if="total > 20" class="reader-pages"><el-button :disabled="page <= 1 || busy" @click="page--; load()">上一页</el-button><span>{{ page }} / {{ Math.ceil(total / 20) }}</span><el-button :disabled="page * 20 >= total || busy" @click="page++; load()">下一页</el-button></div>
       </section>
-      <section v-if="!['goals', 'actions', 'feedback'].includes(tab)" class="reader-detail" aria-label="阅读内容" :aria-busy="detailBusy">
+      <section v-if="tab === 'ai' || tab === 'period'" class="reader-detail" aria-label="阅读内容" :aria-busy="detailBusy">
         <p v-if="detailBusy" role="status">正在读取内容…</p>
-        <article v-else-if="entry"><p class="reader-eyebrow">日记正文</p><h2>{{ entry.title || '无标题日记' }}</h2><p class="reader-date">写于 {{ format(entry.createdAt) }}<span v-if="entry.coveredFrom"> · 记录 {{ entry.coveredFrom }} 至 {{ entry.coveredTo }}</span></p><MdPreview :model-value="entry.body" :sanitize="sanitizePrivateDiary" no-mermaid no-katex no-highlight /></article>
         <DiaryAiResult v-else-if="report && report.kind !== 'PERIOD' && aiReport" :report="aiReport" :result="report.result" :busy="false" :blocked="true" :can-adopt="false" @locate="locate" />
         <article v-else-if="report" class="period-read"><p class="reader-eyebrow">已生成的分析</p><h2>期间复盘</h2><p class="reader-date">{{ format(report.createdAt) }} · {{ report.model }}</p><p>{{ report.result.coverage }}</p>
           <section v-for="group in [{key:'currentGoals',label:'目标回顾'},{key:'observations',label:'记录中的观察'},{key:'feedback',label:'实际反馈'},{key:'hypotheses',label:'可能的解释'}]" :key="group.key"><template v-if="report.result[group.key]?.length"><h3>{{ group.label }}</h3><div v-for="(claim, i) in report.result[group.key]" :key="i"><p>{{ claim.text }}</p><details v-if="claim.quotes?.length"><summary>核对原文</summary><blockquote v-for="(quote, j) in claim.quotes" :key="j">{{ quote.text }}</blockquote></details></div></template></section>
@@ -95,10 +184,13 @@ onBeforeUnmount(() => { disposed = true; listSequence++; detailSequence++; rows.
         <div v-else class="reader-empty"><h2>选择一条记录，开始阅读</h2><p>这里只展示已有内容，不会发起 AI 请求或修改日记。</p></div>
       </section>
     </div>
+    </div>
+    </template>
   </main>
 </template>
 <style scoped>
 .diary-reader { max-width: 86rem; margin: 5.5rem auto 3rem; padding: 1.5rem 2rem; color: var(--brand-ink, #172d4a); }
+.reader-lists[hidden] { display: none !important; }
 .reader-heading { display: flex; align-items: center; justify-content: space-between; gap: 1rem; margin-bottom: 1.5rem; }.reader-heading h1 { margin: .3rem 0 .7rem; font-size: 2rem; }.reader-heading p,.reader-date { color: var(--brand-muted, #62758c); line-height: 1.7; }.reader-eyebrow { font-size: .8rem; letter-spacing: .08em; }.readonly-badge { border: 1px solid #ccd8e6; border-radius: 2rem; padding: .5rem .8rem; white-space: nowrap; font-size: .8rem; }
 .reader-tabs { display: flex; gap: .3rem; padding: .5rem; background: white; border: 1px solid #dbe2ec; border-radius: .8rem; flex-wrap: wrap; }.reader-tabs button { padding: .8rem 1.1rem; border: none; border-radius: .5rem; background: transparent; color: inherit; cursor: pointer; }.reader-tabs button[aria-current] { background: #e8efff; color: #1046d2; font-weight: 600; }
 .reader-filters { display: flex; align-items: end; gap: .7rem; flex-wrap: wrap; margin: 1.2rem 0; }.reader-filters label { display: grid; gap: .4rem; font-size: .85rem; }.reader-filters input,.reader-filters select { border: 1px solid #cdd8e6; border-radius: .4rem; min-height: 2.5rem; padding: .4rem; max-width: 100%; background: white; color: inherit; }.reader-filters details { flex-basis: 100%; }.reader-filters summary { cursor: pointer; padding: .5rem 0; }

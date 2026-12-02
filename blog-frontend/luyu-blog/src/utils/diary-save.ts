@@ -18,7 +18,10 @@ export class DiarySaver {
   private pending?: { request: DiaryWrite; sequence: number }
   private flight?: Promise<void>; private timer?: ReturnType<typeof setTimeout>; private maximum?: ReturnType<typeof setTimeout>
   private retries = 0; private send: (request: DiaryWrite) => Promise<DiaryAck>; private changed: () => void
-  constructor(send: (request: DiaryWrite) => Promise<DiaryAck>, changed: () => void) { this.send = send; this.changed = changed }
+  private readonly committed?: (ack: DiaryAck, request: DiaryWrite) => void
+  constructor(send: (request: DiaryWrite) => Promise<DiaryAck>, changed: () => void, committed?: (ack: DiaryAck, request: DiaryWrite) => void) {
+    this.send = send; this.changed = changed; this.committed = committed
+  }
   get dirty() { return this.sequence !== this.savedSequence || Boolean(this.pending) }
   snapshot() { return { id: this.id, content: { ...this.content }, revision: this.revision, state: this.state, message: this.message, savedAt: this.savedAt, dirty: this.dirty } }
   private cancelTimers() { clearTimeout(this.timer); clearTimeout(this.maximum); this.timer = undefined; this.maximum = undefined }
@@ -30,6 +33,7 @@ export class DiarySaver {
   }
   edit(patch: Partial<DiaryContent>) {
     if (this.locked || !this.id) return
+    if ((Object.keys(patch) as (keyof DiaryContent)[]).every(key => patch[key] === this.content[key])) return
     this.content = { ...this.content, ...patch }; this.sequence++; this.message = diaryValidation(this.content)
     if (this.state !== 'conflict' && !this.pending) this.state = this.message ? 'failed' : 'dirty'
     this.changed(); if (!this.message && this.state !== 'conflict' && !this.pending) this.schedule()
@@ -54,6 +58,7 @@ export class DiarySaver {
       if (ack.entryId !== pending.request.entryId || ack.mutationId !== pending.request.mutationId || !Number.isSafeInteger(ack.revision) || ack.revision < Math.max(1, pending.request.expectedRevision) || !Number.isFinite(Date.parse(ack.savedAt))) throw new Error('未收到有效的保存确认')
       this.revision = ack.revision; this.savedAt = ack.savedAt; this.savedSequence = pending.sequence; this.pending = undefined; this.retries = 0
       this.state = this.locked ? 'locked' : this.dirty ? 'dirty' : 'clean'
+      if (!this.locked) this.committed?.(ack, pending.request)
     }).catch(error => {
       if (epoch !== this.epoch) return
       const status = Number(error?.status)

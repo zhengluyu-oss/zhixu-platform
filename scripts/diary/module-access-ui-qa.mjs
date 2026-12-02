@@ -88,18 +88,22 @@ await context.route('**/*', async route => {
 })
 
 // Module-sharing regression runs the real shell and reader against controlled, non-production fixtures.
-let sharedAllowed = true, manages = false, holdDetail = false, releaseDetail, capabilityFailure = false
+let sharedAllowed = true, manages = false, holdDetail = false, releaseDetail, capabilityFailure = false, detailFailure = false
 const viewCalls = []
 await context.route('**/api/site-modules/access', route => route.fulfill({ status: 200, contentType: 'application/json', body: JSON.stringify({ code: 200, data: ['home','experience','blog','shares','photos','about','diary'].map(key=>({key,name:key,allowed:key==='diary'?sharedAllowed:true,publicAccess:true})) }) }))
 await context.route('**/api/diary/view/**', async route => {
  const path=new URL(route.request().url()).pathname.slice('/api/diary/view'.length)
- viewCalls.push({path,authorization:route.request().headers().authorization})
+ viewCalls.push({path,authorization:route.request().headers().authorization,body:route.request().method()==='POST'?route.request().postDataJSON():undefined})
  const ok=data=>route.fulfill({status:200,contentType:'application/json',body:JSON.stringify({code:200,data})})
  if(path==='/capabilities' && capabilityFailure)return route.fulfill({status:503,contentType:'application/json',body:JSON.stringify({code:503,msg:'虚构探针故障'})})
  if(path==='/capabilities')return ok({allowed:sharedAllowed,available:sharedAllowed,canManage:manages})
  if(!sharedAllowed)return route.fulfill({status:403,contentType:'application/json',body:JSON.stringify({code:403,msg:'没有查看日记的权限'})})
- if(path==='/entries/search')return ok({records:[entry],total:1,page:1,pageSize:20})
- if(path==='/entries/'+id){if(holdDetail)await new Promise(resolve=>{releaseDetail=resolve});return ok(entry)}
+ if(path==='/entries/search')return ok({records:[entry],total:21,page:route.request().postDataJSON().page,pageSize:20})
+ if(path==='/entries/'+id){
+   if(holdDetail)await new Promise(resolve=>{releaseDetail=resolve})
+   if(detailFailure)return route.fulfill({status:503,contentType:'application/json',body:JSON.stringify({code:503,msg:'虚构详情故障'})})
+   return ok(entry)
+ }
  if(path==='/calendar')return ok([{date:'2026-10-16',count:1}])
  if(/^\/reports\/(ai|period)$/.test(path))return ok({records:[{id:historicalId,kind:path.endsWith('period')?'PERIOD':'QUESTION',createdAt:now,model:'fictional-ui-model'}],total:1,page:1,pageSize:20})
  if(path.startsWith('/reports/ai/'))return ok({...makeReport(historicalId,'QUESTION'),result})
@@ -109,16 +113,35 @@ await context.route('**/api/diary/view/**', async route => {
 })
 const page=await context.newPage()
 page.on('pageerror',error=>evidence.pageErrors.push(error.message))
+const book=page.locator('.reader-row').first()
+const closeDiary=()=>page.getByRole('button',{name:/返回日记列表/}).click()
+const detailCalls=()=>viewCalls.filter(call=>call.path==='/entries/'+id).length
+const listCalls=()=>viewCalls.filter(call=>call.path==='/entries/search').length
 try {
  await page.setViewportSize({width:1440,height:1000})
  await page.goto(base+'/diary')
  await page.getByText('只读浏览',{exact:true}).waitFor()
- await page.locator('.reader-row').first().click()
+ await page.getByPlaceholder('搜索日记文字').fill('阅读')
+ await page.getByRole('button',{name:'筛选',exact:true}).click()
+ await book.waitFor()
+ await page.getByRole('button',{name:'下一页',exact:true}).click()
+ await book.waitFor()
+ assert.equal(viewCalls.filter(call=>call.path==='/entries/search').at(-1).body.page,2)
+ const callsBeforeOpen=listCalls()
+ await book.click()
  await page.getByRole('heading',{name:entry.title,exact:true}).waitFor()
+ assert.equal(page.url(),base+'/diary?entry='+id+'&mode=read')
  assert.equal(await page.locator('.md-editor-input-wrapper,textarea,[contenteditable=true]').count(),0)
  assert.equal(await page.getByRole('button',{name:'新建日记',exact:true}).count(),0)
  assert.equal(await page.evaluate(()=>document.documentElement.scrollWidth<=innerWidth),true)
  await page.screenshot({path:join(output,'shared-desktop.png')})
+ await closeDiary()
+ await book.waitFor()
+ assert.equal(await page.getByPlaceholder('搜索日记文字').inputValue(),'阅读')
+ assert.ok(await page.getByText('2 / 2',{exact:true}).isVisible())
+ assert.ok(await book.evaluate(element=>document.activeElement===element))
+ assert.equal(listCalls(),callsBeforeOpen)
+ evidence.checks.push('reader back restores keyword, page and row focus without another list request')
  await page.getByRole('button',{name:'问答与复盘',exact:true}).click()
  await page.getByRole('button',{name:/历史问答/}).click()
  await page.getByRole('heading',{name:'AI 回答',exact:true}).waitFor()
@@ -126,6 +149,7 @@ try {
  await page.getByText('引用来源',{exact:false}).last().click()
  await page.getByRole('button',{name:new RegExp('S1 ·')}).click()
  await page.getByRole('heading',{name:entry.title,exact:true}).waitFor()
+ await closeDiary()
  await page.getByRole('button',{name:'期间复盘',exact:true}).click()
  await page.getByRole('button',{name:/期间复盘.*2026/}).click()
  await page.getByText('虚构期间复盘',{exact:true}).waitFor()
@@ -139,18 +163,31 @@ try {
   await page.getByRole('heading',{name:entry.title,exact:true}).waitFor()
   assert.equal(await page.evaluate(()=>document.documentElement.scrollWidth<=innerWidth),true)
   await page.screenshot({path:join(output,'shared-mobile-'+width+'.png')})
+  await closeDiary()
  }
+ const listsBeforeDirect=listCalls(), detailsBeforeDirect=detailCalls()
+ detailFailure=true
+ await page.goto(base+'/diary?entry='+id+'&mode=read')
+ await page.getByText('虚构详情故障',{exact:true}).waitFor()
+ detailFailure=false
+ await page.getByRole('button',{name:'重新读取',exact:true}).click()
+ await page.getByRole('heading',{name:entry.title,exact:true}).waitFor()
+ assert.equal(detailCalls(),detailsBeforeDirect+2)
+ assert.equal(listCalls(),listsBeforeDirect)
+ evidence.checks.push('direct read and retry use the same reader detail endpoint without fetching list')
+ await closeDiary()
  await page.evaluate(()=>sessionStorage.setItem('module-anonymous','1'))
  await page.reload()
  await page.getByText('只读浏览',{exact:true}).waitFor()
  await page.locator('.reader-row').first().click()
  await page.getByRole('heading',{name:entry.title,exact:true}).waitFor()
  assert.equal(viewCalls.at(-1).authorization,undefined)
+ await closeDiary()
  evidence.checks.push('anonymous public reading and mobile 360/390 without horizontal overflow')
  // An in-flight detail response cannot repopulate a reader after revocation.
  holdDetail=true
  await page.locator('.reader-row').first().click()
- await page.waitForFunction(()=>document.querySelector('.reader-detail')?.getAttribute('aria-busy')==='true')
+ await page.waitForFunction(()=>document.querySelector('.diary-reading')?.getAttribute('aria-busy')==='true')
  sharedAllowed=false
  await page.evaluate(()=>window.dispatchEvent(new Event('focus')))
  await page.waitForURL(/access-denied/)
