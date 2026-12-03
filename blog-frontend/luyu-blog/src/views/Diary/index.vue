@@ -12,6 +12,7 @@ import { registerPrivateWorkspaceGuard } from '@/utils/private-workspace'
 import DiaryAiPanel from './DiaryAiPanel.vue'
 import CoachingPanel from './CoachingPanel.vue'
 import DiaryReadingView from './DiaryReadingView.vue'
+import DiaryBook from './DiaryBook.vue'
 import { EditPen, Reading, ChatDotRound, DocumentChecked, Aim, Lock } from '@element-plus/icons-vue'
 
 const user = useUserStore(), route = useRoute(), router = useRouter()
@@ -24,6 +25,8 @@ const view = ref(saver.snapshot()), metadata = ref<DiaryEntry>(), serverConflict
 const routeEntry = computed(() => typeof route.query.entry === 'string' ? route.query.entry : '')
 const readMode = computed(() => route.query.mode === 'read')
 const listMode = computed(() => route.query.mode === 'list')
+const bookOpen = ref(false)
+watch(listMode, () => { bookOpen.value = false })
 const editorId = computed(() => !readMode.value && !listMode.value ? routeEntry.value : '')
 const readingEntry = ref<DiaryEntry>(), readingError = ref('')
 const editorLoading = ref(false), editorError = ref('')
@@ -328,7 +331,8 @@ onBeforeUnmount(() => { disposed = true; identitySequence++; detailSequence++; l
     <template v-else>
       <DiaryReadingView v-if="readMode" :entry="readingEntry" :entry-id="routeEntry" :error="readingError" can-edit
         @back="closeReading" @retry="fetchReading" @edit="choose(routeEntry)" />
-      <div :hidden="readMode" class="diary-workspaces">
+      <DiaryBook v-if="listMode && bookOpen" :key="account" @close="bookOpen = false" />
+      <div :hidden="readMode || listMode && bookOpen" class="diary-workspaces">
       <nav class="workspace-nav" aria-label="日记工作区">
         <button type="button" :aria-pressed="listMode" @click="openList"><Reading aria-hidden="true" /><span><strong>查阅日记</strong><small>查找与阅读</small></span></button>
         <button v-for="item in workspaceItems" :key="item.key" type="button" :aria-pressed="!listMode && workspace === item.key" @click="selectWorkspace(item.key)"><component :is="item.icon" aria-hidden="true" /><span><strong>{{ item.label }}</strong><small>{{ item.hint }}</small></span></button>
@@ -339,6 +343,7 @@ onBeforeUnmount(() => { disposed = true; identitySequence++; detailSequence++; l
       <div class="diary-columns" :class="{ 'list-only': listMode }">
         <aside ref="browseList" class="diary-browser" :class="{ expanded: listMode || browsing }" aria-label="查阅日记">
           <div class="browser-heading"><h2>查阅记录</h2><span v-if="total !== null">{{ total }} 篇</span></div>
+          <el-button v-if="listMode" type="primary" @click="bookOpen = true">打开日记书</el-button>
           <details class="browser-tools"><summary>日历与筛选</summary>
           <h2>写作日历</h2><label>月份<input v-model="month" type="month" @change="loadCalendar" /></label><p class="hint">按北京时间的创建日期计数，一篇跨日记录只算一篇。</p><p v-if="calendarError" role="alert">{{ calendarError }}</p>
           <div class="calendar-grid"><span v-for="day in ['日','一','二','三','四','五','六']" :key="day" class="weekday">{{ day }}</span><template v-for="(cell, index) in calendarCells" :key="index"><span v-if="!cell" /><button v-else type="button" :title="cell.date + ' 创建 ' + countFor(cell.date) + ' 篇'" @click="filter.axis = 'created'; filter.from = cell.date; filter.to = cell.date; filter.page = 1; loadList()">{{ cell.day }}<small v-if="countFor(cell.date)">{{ countFor(cell.date) }}篇</small></button></template></div>
